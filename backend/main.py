@@ -28,6 +28,7 @@ from backend.core.config import (
     FRONTEND_DIST_DIR,
     ensure_data_dirs,
 )
+from backend.core.http_client import close_shared_transports
 from backend.core.os_adapter import os_adapter
 from backend.db.database import AsyncSessionLocal, get_db, init_db
 from backend.db.models import GameMediaPath
@@ -96,8 +97,9 @@ async def lifespan(app: FastAPI):
                 await prewarm_task
             except asyncio.CancelledError:
                 pass
-        # 应用关闭时强制落盘尚未写入的游玩时长
+        # 应用关闭时强制落盘尚未写入的游玩时长并关闭共享 HTTP 连接池
         await process_tracker.shutdown_flush()
+        await close_shared_transports()
 
 
 app = FastAPI(

@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.http_client import close_shared_transports, invalidate_proxy_url_cache
+from backend.core.scraper_cache import clear_scraper_caches
 from backend.core.scraper_settings import (
     is_masked_placeholder,
     load_scraper_settings,
@@ -171,6 +173,12 @@ async def update_setting(
             db.add(AppStateSetting(key="bangumi_token", value=token_val))
 
     await db.commit()
+
+    if key == "proxy_url":
+        invalidate_proxy_url_cache()
+        await close_shared_transports()
+    if key in ("proxy_url", "api_keys", "bangumi_token", "allow_nsfw_scrape"):
+        clear_scraper_caches()
 
     # 敏感键响应脱敏
     if key == "bangumi_token":

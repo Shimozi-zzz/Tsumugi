@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncIterator
 import hashlib
 import logging
 import os
@@ -12,6 +13,7 @@ from pydantic import BaseModel, Field
 import yt_dlp
 
 from backend.core.config import ASSETS_DIR, DATA_DIR
+from backend.core.scraper_cache import asset_cache
 from backend.scrapers.bangumi import BangumiScraper
 from backend.scrapers.bilibili import (
     BILIBILI_REFERER,
@@ -579,11 +581,24 @@ async def _fetch_steam_candidates(
                 return candidates
 
             if asset_type == "hero":
-                details = await asyncio.gather(
-                    *[_steam_appdetails(client, str(a.get("id") or "")) for a in apps[:3]],
+                hero_targets = [a for a in apps[:3] if str(a.get("id") or "").strip()]
+                details_coros = [_steam_appdetails(client, str(a.get("id") or "")) for a in hero_targets]
+                hero_check_coros = [
+                    scraper._check_url_exists(
+                        client,
+                        f"{STEAM_CDN_BASE}/{str(a.get('id') or '').strip()}/library_hero.jpg",
+                    )
+                    for a in hero_targets
+                ]
+                combined = await asyncio.gather(
+                    *details_coros,
+                    *hero_check_coros,
                     return_exceptions=True,
                 )
-                for app_entry, info in zip(apps[:3], details):
+                details = combined[: len(hero_targets)]
+                hero_oks = combined[len(hero_targets) :]
+
+                for app_entry, info, hero_ok in zip(hero_targets, details, hero_oks):
                     appid = str(app_entry.get("id") or "").strip()
                     name = (
                         str(info.get("name") or app_entry.get("name") or appid).strip()
@@ -593,7 +608,7 @@ async def _fetch_steam_candidates(
                     if not appid:
                         continue
                     hero_url = f"{STEAM_CDN_BASE}/{appid}/library_hero.jpg"
-                    if hero_url not in seen_urls and await scraper._check_url_exists(client, hero_url):
+                    if hero_url not in seen_urls and hero_ok is True:
                         seen_urls.add(hero_url)
                         candidates.append(
                             AssetCandidate(
@@ -911,17 +926,19 @@ async def _fetch_bilibili_pv_candidates(
         return []
     game_titles = [t for t in [cleaned, *alt_titles] if t and t.strip()]
 
+    batches = await asyncio.gather(
+        *[_search_bilibili_pv(f"{cleaned} {suffix}", proxy_url, game_titles) for suffix in ("PV", "宣传片")],
+        return_exceptions=True,
+    )
     merged: list[AssetCandidate] = []
     seen_urls: set[str] = set()
-
-    for suffix in ("PV", "宣传片"):
-        batch = await _search_bilibili_pv(f"{cleaned} {suffix}", proxy_url, game_titles)
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
         for item in batch:
             if item.url and item.url not in seen_urls:
                 seen_urls.add(item.url)
                 merged.append(item)
-        if len(merged) >= 4:
-            break
 
     return merged[:8]
 
@@ -947,16 +964,19 @@ async def _fetch_youtube_pv_candidates(
             logger.debug("[YouTube] PV search timeout/error for %r: %s", term, exc)
             return []
 
+    batches = await asyncio.gather(
+        *[_run_yt(f"{cleaned} {suffix}") for suffix in ("PV", "trailer")],
+        return_exceptions=True,
+    )
     merged: list[AssetCandidate] = []
     seen_urls: set[str] = set()
-    for suffix in ("PV", "trailer"):
-        batch = await _run_yt(f"{cleaned} {suffix}")
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
         for item in batch:
             if item.url and item.url not in seen_urls:
                 seen_urls.add(item.url)
                 merged.append(item)
-        if len(merged) >= 4:
-            break
     return merged[:6]
 
 
@@ -1043,7 +1063,10 @@ async def _search_image_pipeline(
 
     warnings: list[str] = []
 
-    async def _query_single_source(
+    def _is_native_fn(fn: Any) -> bool:
+        return getattr(fn, "__module__", "") == __name__
+
+    async def _query_single_source_uncached(
         src_name: str,
         search_q: str,
         *,
@@ -1081,6 +1104,61 @@ async def _search_image_pipeline(
                 return []
             return await _fetch_touchgal_candidates(fetch_type, search_q, tgal)
         return []
+
+    def _source_fetcher_is_native(src_name: str) -> bool:
+        fn_map = {
+            "steamgriddb": _fetch_sgdb_candidates,
+            "vndb": _fetch_vndb_candidates,
+            "bangumi": _fetch_bangumi_candidates,
+            "steam": _fetch_steam_candidates,
+            "touchgal": _fetch_touchgal_candidates,
+            "ymgal": _fetch_generic_scraper_image_candidates,
+            "kungal": _fetch_generic_scraper_image_candidates,
+            "dlsite": _fetch_generic_scraper_image_candidates,
+            "igdb": _fetch_generic_scraper_image_candidates,
+        }
+        return _is_native_fn(fn_map.get(src_name))
+
+    async def _query_single_source(
+        src_name: str,
+        search_q: str,
+        *,
+        record_warnings: bool,
+    ) -> list[AssetCandidate]:
+        if not _source_fetcher_is_native(src_name):
+            return await _query_single_source_uncached(
+                src_name, search_q, record_warnings=record_warnings
+            )
+        scraper_obj = scrapers.get(src_name)
+        cred_part = ""
+        if scraper_obj is not None:
+            cred_part = hashlib.sha1(
+                f"{getattr(scraper_obj, 'api_key', '')}|{getattr(scraper_obj, 'client_id', '')}|{getattr(scraper_obj, 'base_url', '')}".encode("utf-8")
+            ).hexdigest()[:8]
+            allow_nsfw_flag = int(bool(getattr(scraper_obj, "allow_nsfw", True)))
+            proxy_part = str(getattr(scraper_obj, "proxy_url", ""))
+        else:
+            allow_nsfw_flag = 1
+            proxy_part = ""
+
+        # 未配置 SGDB Key 时不写入成功结果缓存（直接走原路径以收集提示 warning）
+        if src_name == "steamgriddb" and not sgdb.api_key:
+            return await _query_single_source_uncached(
+                src_name, search_q, record_warnings=record_warnings
+            )
+
+        cache_key = (
+            f"asset:{fetch_type}:{src_name}:{search_q}:{steam_appid}:"
+            f"{allow_nsfw_flag}:{proxy_part}:{cred_part}"
+        )
+        return await asset_cache.get_or_fetch(
+            cache_key,
+            lambda: _query_single_source_uncached(
+                src_name, search_q, record_warnings=record_warnings
+            ),
+            clone_fn=lambda items: [it.model_copy(deep=True) for it in items],
+            should_cache=lambda items: bool(items),
+        )
 
     def _can_retry_alt(src_name: str) -> bool:
         if src_name == "steamgriddb":
@@ -1194,17 +1272,30 @@ async def search_asset_candidates(
         steam_empty = False
 
         if norm_source in ("auto", "all"):
-            steam_items = await _fetch_steam_pv_candidates(
-                cleaned_q,
-                steam_appid=steam_appid,
-                alt_titles=alt_titles,
-                proxy_url=proxy_url,
+            steam_task = asyncio.create_task(
+                _fetch_steam_pv_candidates(
+                    cleaned_q,
+                    steam_appid=steam_appid,
+                    alt_titles=alt_titles,
+                    proxy_url=proxy_url,
+                )
             )
-            if steam_items:
-                pv_items = steam_items
-            else:
-                steam_empty = True
-                pv_items = await _fetch_video_pv_candidates(cleaned_q, proxy_url, alt_titles=alt_titles)
+            video_task = asyncio.create_task(
+                _fetch_video_pv_candidates(cleaned_q, proxy_url, alt_titles=alt_titles)
+            )
+            try:
+                steam_items = await steam_task
+                if steam_items:
+                    if not video_task.done():
+                        video_task.cancel()
+                    pv_items = steam_items
+                else:
+                    steam_empty = True
+                    pv_items = await video_task
+            finally:
+                for t in (steam_task, video_task):
+                    if not t.done():
+                        t.cancel()
         elif norm_source == "steam":
             pv_items = await _fetch_steam_pv_candidates(
                 cleaned_q,
@@ -1365,6 +1456,408 @@ async def search_asset_candidates(
         "steam_empty": False,
         "warnings": dedup_warnings,
         "items": [it.model_dump() for it in merged],
+    }
+
+
+async def search_asset_candidates_stream(
+    asset_type: AssetType,
+    query: str,
+    source: str = "all",
+    proxy_url: str = "",
+    api_keys: dict[str, Any] | None = None,
+    allow_nsfw: bool = True,
+    steam_appid: str = "",
+    alt_title: str = "",
+    per_source_timeout: float = IMAGE_SOURCE_TIMEOUT_SEC,
+    enabled_sources: dict[str, bool] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """
+    流式资产（封面 / Hero / Logo / 侧封 / PV）并发检索生成器：
+    先推送 meta 事件，随后每个源完成立即去重推送 chunk 事件，最后推送 done 事件。
+    """
+    cleaned_q = (query or "").strip()
+    cleaned_alt = (alt_title or "").strip()
+    if not cleaned_q and cleaned_alt:
+        cleaned_q, cleaned_alt = cleaned_alt, ""
+    alt_titles = [cleaned_alt] if cleaned_alt and cleaned_alt != cleaned_q else []
+    keys = api_keys or {}
+    sgdb_key = str(keys.get("steamgriddb") or "").strip()
+    bgm_key = str(keys.get("bangumi") or "").strip()
+    tgal_key = str(keys.get("touchgal") or "").strip()
+
+    is_hero_search = asset_type in ("hero", "background")
+    effective_type: AssetType = "hero" if is_hero_search else asset_type
+    norm_source = SOURCE_ALIASES.get((source or "all").strip().lower(), "all")
+
+    if not cleaned_q and not (steam_appid or "").strip():
+        yield {
+            "event": "meta",
+            "data": {
+                "asset_type": asset_type,
+                "query": cleaned_q,
+                "source": norm_source,
+                "sources": [],
+                "sgdb_configured": bool(sgdb_key),
+                "total_count": 0,
+            },
+        }
+        yield {
+            "event": "done",
+            "data": {"count": 0, "warnings": [], "steam_empty": False, "completed_count": 0, "total_count": 0},
+        }
+        return
+
+    # 1. PV 流式编排
+    if effective_type == "pv":
+        if norm_source in ("auto", "all"):
+            yield {
+                "event": "meta",
+                "data": {
+                    "asset_type": asset_type,
+                    "query": cleaned_q,
+                    "source": norm_source,
+                    "sources": ["steam", "bilibili", "youtube"],
+                    "sgdb_configured": bool(sgdb_key),
+                    "total_count": 3,
+                },
+            }
+            steam_task = asyncio.create_task(
+                _fetch_steam_pv_candidates(
+                    cleaned_q,
+                    steam_appid=steam_appid,
+                    alt_titles=alt_titles,
+                    proxy_url=proxy_url,
+                )
+            )
+            bili_task = asyncio.create_task(_fetch_bilibili_pv_candidates(cleaned_q, alt_titles, proxy_url))
+            yt_task = asyncio.create_task(_fetch_youtube_pv_candidates(cleaned_q, proxy_url))
+
+            steam_empty = False
+            sent_count = 0
+            try:
+                steam_items = await steam_task
+                if steam_items:
+                    for t in (bili_task, yt_task):
+                        if not t.done():
+                            t.cancel()
+                    sent_count = len(steam_items)
+                    yield {
+                        "event": "chunk",
+                        "data": {
+                            "source": "steam",
+                            "role": "pv",
+                            "new_items": [it.model_dump() for it in steam_items],
+                            "updated_items": [],
+                            "warnings": [],
+                            "steam_empty": False,
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    yield {
+                        "event": "done",
+                        "data": {
+                            "count": sent_count,
+                            "warnings": [],
+                            "steam_empty": False,
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    return
+
+                steam_empty = True
+                yield {
+                    "event": "chunk",
+                    "data": {
+                        "source": "steam",
+                        "role": "pv",
+                        "new_items": [],
+                        "updated_items": [],
+                        "warnings": [],
+                        "steam_empty": True,
+                        "completed_count": 1,
+                        "total_count": 3,
+                    },
+                }
+
+                async def _tagged_pv(tag: str, coro: Any) -> tuple[str, list[AssetCandidate]]:
+                    try:
+                        return tag, (await coro or [])
+                    except Exception:
+                        return tag, []
+
+                seen_urls: set[str] = set()
+                completed = 1
+                sub_tasks = [
+                    _tagged_pv("bilibili", bili_task),
+                    _tagged_pv("youtube", yt_task),
+                ]
+                for fut in asyncio.as_completed(sub_tasks):
+                    src_tag, batch = await fut
+                    completed += 1
+                    new_items: list[dict[str, Any]] = []
+                    for it in batch:
+                        if it.url and it.url not in seen_urls:
+                            seen_urls.add(it.url)
+                            new_items.append(it.model_dump())
+                            sent_count += 1
+                    yield {
+                        "event": "chunk",
+                        "data": {
+                            "source": src_tag,
+                            "role": "pv",
+                            "new_items": new_items,
+                            "updated_items": [],
+                            "warnings": [],
+                            "steam_empty": True,
+                            "completed_count": completed,
+                            "total_count": 3,
+                        },
+                    }
+                yield {
+                    "event": "done",
+                    "data": {
+                        "count": sent_count,
+                        "warnings": [],
+                        "steam_empty": steam_empty,
+                        "completed_count": 3,
+                        "total_count": 3,
+                    },
+                }
+            finally:
+                for t in (steam_task, bili_task, yt_task):
+                    if not t.done():
+                        t.cancel()
+            return
+
+        # 单选 PV 平台
+        yield {
+            "event": "meta",
+            "data": {
+                "asset_type": asset_type,
+                "query": cleaned_q,
+                "source": norm_source,
+                "sources": [norm_source],
+                "sgdb_configured": bool(sgdb_key),
+                "total_count": 1,
+            },
+        }
+        if norm_source == "steam":
+            pv_items = await _fetch_steam_pv_candidates(
+                cleaned_q,
+                steam_appid=steam_appid,
+                alt_titles=alt_titles,
+                proxy_url=proxy_url,
+            )
+            steam_empty = len(pv_items) == 0
+        elif norm_source == "bilibili":
+            pv_items = await _fetch_bilibili_pv_candidates(cleaned_q, alt_titles, proxy_url)
+            steam_empty = False
+        elif norm_source == "youtube":
+            pv_items = await _fetch_youtube_pv_candidates(cleaned_q, proxy_url)
+            steam_empty = False
+        else:
+            pv_items = await _fetch_video_pv_candidates(cleaned_q, proxy_url, alt_titles=alt_titles)
+            steam_empty = False
+
+        yield {
+            "event": "chunk",
+            "data": {
+                "source": norm_source,
+                "role": "pv",
+                "new_items": [it.model_dump() for it in pv_items],
+                "updated_items": [],
+                "warnings": [],
+                "steam_empty": steam_empty,
+                "completed_count": 1,
+                "total_count": 1,
+            },
+        }
+        yield {
+            "event": "done",
+            "data": {
+                "count": len(pv_items),
+                "warnings": [],
+                "steam_empty": steam_empty,
+                "completed_count": 1,
+                "total_count": 1,
+            },
+        }
+        return
+
+    # 2. 图片资产流式编排（Cover / Spine / Logo / Hero）
+    scrapers: dict[str, Any] = {
+        "steamgriddb": SteamGridDBScraper(proxy_url=proxy_url, api_key=sgdb_key, allow_nsfw=allow_nsfw),
+        "vndb": VNDBScraper(proxy_url=proxy_url, allow_nsfw=allow_nsfw),
+        "bangumi": BangumiScraper(proxy_url=proxy_url, api_key=bgm_key, allow_nsfw=allow_nsfw),
+        "steam": SteamScraper(proxy_url=proxy_url, allow_nsfw=allow_nsfw),
+        "touchgal": TouchGalScraper(proxy_url=proxy_url, api_key=tgal_key, allow_nsfw=allow_nsfw),
+        "ymgal": YMGalScraper(
+            proxy_url=proxy_url,
+            client_id=str(keys.get("ymgal_client_id") or ""),
+            client_secret=str(keys.get("ymgal_client_secret") or ""),
+            allow_nsfw=allow_nsfw,
+        ),
+        "kungal": KungalScraper(
+            proxy_url=proxy_url,
+            api_key=str(keys.get("kungal_token") or ""),
+            base_url=str(keys.get("kungal_base_url") or ""),
+            allow_nsfw=allow_nsfw,
+        ),
+        "dlsite": DLsiteScraper(proxy_url=proxy_url, allow_nsfw=allow_nsfw),
+        "igdb": IGDBScraper(
+            proxy_url=proxy_url,
+            client_id=str(keys.get("igdb_client_id") or ""),
+            client_secret=str(keys.get("igdb_client_secret") or ""),
+            allow_nsfw=allow_nsfw,
+        ),
+    }
+
+    job_specs: list[tuple[Literal["cover", "spine", "logo", "hero"], str, bool]] = []
+    if is_hero_search:
+        for src in _resolve_image_sources("hero", norm_source, enabled_sources):
+            job_specs.append(("hero", src, True))
+        for src in _resolve_image_sources("cover", norm_source, enabled_sources):
+            job_specs.append(("cover", src, False))
+    else:
+        pipe_type: Literal["cover", "spine", "logo"] = (
+            "logo" if effective_type == "logo" else ("spine" if effective_type == "spine" else "cover")
+        )
+        for src in _resolve_image_sources(pipe_type, norm_source, enabled_sources):
+            job_specs.append((pipe_type, src, True))
+
+    total_count = len(job_specs)
+    yield {
+        "event": "meta",
+        "data": {
+            "asset_type": asset_type,
+            "query": cleaned_q,
+            "source": norm_source,
+            "sources": list(dict.fromkeys(src for _ft, src, _cw in job_specs)),
+            "sgdb_configured": bool(sgdb_key),
+            "total_count": total_count,
+        },
+    }
+
+    if total_count == 0:
+        yield {
+            "event": "done",
+            "data": {"count": 0, "warnings": [], "steam_empty": False, "completed_count": 0, "total_count": 0},
+        }
+        return
+
+    async def _run_job(
+        fetch_t: Literal["cover", "spine", "logo", "hero"],
+        src_name: str,
+        collect_w: bool,
+    ) -> tuple[str, str, list[AssetCandidate], list[str]]:
+        items_found, warns = await _search_image_pipeline(
+            fetch_t,
+            query=cleaned_q,
+            alt_titles=alt_titles,
+            norm_source=src_name,
+            steam_appid=steam_appid,
+            scrapers=scrapers,
+            enabled_sources=enabled_sources,
+            per_source_timeout=per_source_timeout,
+            collect_warnings=collect_w,
+        )
+        role = "hero" if fetch_t == "hero" else ("cover" if fetch_t in ("cover", "spine") else "logo")
+        return role, src_name, items_found, warns
+
+    tasks = [asyncio.create_task(_run_job(ft, src, cw)) for ft, src, cw in job_specs]
+    items_by_url: dict[str, AssetCandidate] = {}
+    all_warnings: list[str] = []
+    completed_count = 0
+
+    try:
+        for fut in asyncio.as_completed(tasks):
+            role, src_name, batch, warns = await fut
+            completed_count += 1
+            for w in warns:
+                if w not in all_warnings:
+                    all_warnings.append(w)
+
+            new_items: list[dict[str, Any]] = []
+            updated_items: list[dict[str, Any]] = []
+            for item in batch:
+                url_key = _canonicalize_asset_url(item.url)
+                if not url_key:
+                    continue
+                if not item.platform:
+                    item.platform = item.source
+
+                existing = items_by_url.get(url_key)
+                if existing is not None:
+                    if is_hero_search:
+                        changed = False
+                        if role == "hero":
+                            was_cover_only = existing.asset_role != "hero"
+                            if was_cover_only:
+                                existing.asset_role = "hero"
+                                existing.source = item.source
+                                existing.platform = item.platform or item.source
+                                if item.title:
+                                    existing.title = item.title
+                                if item.thumb_url:
+                                    existing.thumb_url = item.thumb_url
+                                changed = True
+                            if "hero" not in existing.asset_roles:
+                                existing.asset_roles.insert(0, "hero")
+                                changed = True
+                            if item.width and (was_cover_only or not existing.width):
+                                existing.width = item.width
+                                changed = True
+                            if item.height and (was_cover_only or not existing.height):
+                                existing.height = item.height
+                                changed = True
+                        elif role == "cover":
+                            if "cover" not in existing.asset_roles:
+                                existing.asset_roles.append("cover")
+                                changed = True
+                            if not existing.width and item.width:
+                                existing.width = item.width
+                                changed = True
+                            if not existing.height and item.height:
+                                existing.height = item.height
+                                changed = True
+                        if changed:
+                            updated_items.append(existing.model_dump())
+                    continue
+
+                if role in ("hero", "cover"):
+                    item.asset_role = "hero" if role == "hero" else "cover"
+                    item.asset_roles = [item.asset_role]
+                items_by_url[url_key] = item
+                new_items.append(item.model_dump())
+
+            yield {
+                "event": "chunk",
+                "data": {
+                    "source": src_name,
+                    "role": role,
+                    "new_items": new_items,
+                    "updated_items": updated_items,
+                    "warnings": warns,
+                    "completed_count": completed_count,
+                    "total_count": total_count,
+                },
+            }
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+
+    yield {
+        "event": "done",
+        "data": {
+            "count": len(items_by_url),
+            "warnings": all_warnings,
+            "steam_empty": False,
+            "completed_count": completed_count,
+            "total_count": total_count,
+        },
     }
 
 

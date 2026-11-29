@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
 import time
 from typing import Any
+import weakref
 
 import httpx
 
@@ -46,6 +48,19 @@ _META_TAG_RE = re.compile(
 
 # 进程级 Token 缓存：key = (client_id, client_secret) -> (access_token, expire_ts)
 _TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_TOKEN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_token_lock() -> asyncio.Lock | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    lock = _TOKEN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TOKEN_LOCKS[loop] = lock
+    return lock
 
 
 def _clean_text(raw: Any) -> str:
@@ -151,26 +166,39 @@ class YMGalScraper(BaseScraper):
             if token and exp > now + 30:
                 return token
 
-        params = {
-            "grant_type": "client_credentials",
-            "client_id": cid,
-            "client_secret": csec,
-            "scope": "public",
-        }
-        try:
-            resp = await client.get(YMGAL_OAUTH_URL, params=params)
-            if resp.status_code != 200:
-                resp = await client.post(YMGAL_OAUTH_URL, params=params)
-            if resp.status_code == 200:
-                data = resp.json()
-                token = str(data.get("access_token") or "").strip()
-                expires_in = int(data.get("expires_in") or 3600)
-                if token:
-                    _TOKEN_CACHE[cache_key] = (token, now + max(60, expires_in - 60))
-                    return token
-        except Exception as exc:
-            logger.debug("YMGal OAuth token fetch failed: %s", exc)
-        return ""
+        async def _fetch_token() -> str:
+            now_inner = time.monotonic()
+            if not force_refresh and cache_key in _TOKEN_CACHE:
+                token_inner, exp_inner = _TOKEN_CACHE[cache_key]
+                if token_inner and exp_inner > now_inner + 30:
+                    return token_inner
+
+            params = {
+                "grant_type": "client_credentials",
+                "client_id": cid,
+                "client_secret": csec,
+                "scope": "public",
+            }
+            try:
+                resp = await client.get(YMGAL_OAUTH_URL, params=params)
+                if resp.status_code != 200:
+                    resp = await client.post(YMGAL_OAUTH_URL, params=params)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    token_val = str(data.get("access_token") or "").strip()
+                    expires_in = int(data.get("expires_in") or 3600)
+                    if token_val:
+                        _TOKEN_CACHE[cache_key] = (token_val, now_inner + max(60, expires_in - 60))
+                        return token_val
+            except Exception as exc:
+                logger.debug("YMGal OAuth token fetch failed: %s", exc)
+            return ""
+
+        lock = _get_token_lock()
+        if lock is None:
+            return await _fetch_token()
+        async with lock:
+            return await _fetch_token()
 
     async def _authorized_get(self, client, url: str, params: dict[str, Any]) -> dict[str, Any] | None:
         token = await self._get_access_token(client, force_refresh=False)

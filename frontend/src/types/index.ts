@@ -357,6 +357,106 @@ export interface ScraperSearchResponse {
   items: ScrapedGameItem[]
 }
 
+export interface ScraperSearchStreamMeta {
+  source: string
+  category?: ScraperCategory
+  sources: string[]
+  query: string
+  direct_match?: { source: string; source_id: string } | null
+  sgdb_configured: boolean
+  igdb_configured?: boolean
+  touchgal_configured?: boolean
+  available_sources?: ScraperSourceDescriptor[]
+  total_count: number
+}
+
+export interface ScraperSearchStreamChunk {
+  source: string
+  direct_match?: { source: string; source_id: string } | null
+  items: ScrapedGameItem[]
+  error?: string
+  completed_count: number
+  total_count: number
+}
+
+export interface ScraperSearchStreamDone {
+  source_errors: Record<string, string>
+  completed_count: number
+  total_count: number
+}
+
+export interface ScraperEnrichStreamMeta {
+  sources: string[]
+  total_count: number
+  sgdb_configured: boolean
+  warnings: string[]
+}
+
+export interface ScraperEnrichStreamChunk {
+  source: string
+  descriptions: ScraperEnrichDescriptionItem[]
+  covers: ScraperEnrichVisualItem[]
+  backgrounds: ScraperEnrichVisualItem[]
+  logos: ScraperEnrichVisualItem[]
+  merged_external_ids: Record<string, string>
+  completed_count: number
+  total_count: number
+}
+
+export interface ScraperEnrichStreamDone {
+  merged_external_ids: Record<string, string>
+  sgdb_configured: boolean
+  warnings: string[]
+  completed_count: number
+  total_count: number
+}
+
+export interface AssetSearchStreamMeta {
+  asset_type: PickerAssetType
+  query: string
+  source: string
+  sources: string[]
+  sgdb_configured: boolean
+  total_count: number
+}
+
+export interface AssetSearchStreamChunk {
+  source: string
+  role: string
+  new_items: AssetCandidate[]
+  updated_items: AssetCandidate[]
+  warnings: string[]
+  steam_empty?: boolean
+  completed_count: number
+  total_count: number
+}
+
+export interface AssetSearchStreamDone {
+  count: number
+  warnings: string[]
+  steam_empty?: boolean
+  completed_count: number
+  total_count: number
+}
+
+export interface BatchImportStreamMeta {
+  total: number
+  auto_scrape: boolean
+}
+
+export interface BatchImportStreamChunk {
+  phase: 'scraping' | 'saving' | 'downloading'
+  completed: number
+  total: number
+  current_title: string
+}
+
+export interface BatchImportStreamDone {
+  imported_count: number
+  imported_ids: number[]
+  errors: { title: string; error: string }[]
+}
+
 export interface ScraperAggregateResponse {
   item: ScrapedGameItem
   matched_sources: string[]

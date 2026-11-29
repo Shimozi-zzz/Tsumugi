@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   assetProxyUrl,
   gamesApi,
@@ -13,6 +13,7 @@ import { useLibraryStore } from '@/stores/library'
 import { useTaskStore } from '@/stores/tasks'
 import type {
   AssetCandidate,
+  BatchImportStreamDone,
   BatchScanCandidate,
   MediaSaveMode,
   MusicCandidate,
@@ -22,6 +23,13 @@ import type {
   ScraperSourceDescriptor,
 } from '@/types'
 import { normalizePlatformBadge } from '@/utils/platform'
+import {
+  detectDirectScraperHint,
+  mergeAndSortSearchResults,
+  searchCardKey,
+  sortEnrichDescriptions,
+  sortEnrichVisuals,
+} from '@/utils/scraperStreamHelpers'
 
 const store = useLibraryStore()
 const taskStore = useTaskStore()
@@ -81,32 +89,12 @@ const searchedOnce = ref(false)
 const directMatchInfo = ref<{ source: string; source_id: string } | null>(null)
 const sourceErrors = ref<Record<string, string>>({})
 const brokenCardCovers = ref<Set<string>>(new Set())
+const searchProgress = reactive({ completed: 0, total: 0 })
+let searchAbortController: AbortController | null = null
+let searchSeq = 0
 
 // 客户端实时识别粘贴的直查链接/编号，给用户清晰即时反馈
-const detectedDirectHint = computed<{ sourceLabel: string; id: string } | null>(() => {
-  const raw = keyword.value.trim()
-  if (!raw) return null
-  let m = raw.match(/kungal\.(?:com|org)\/(?:[^/]+\/)?galgame\/(\d+)/i)
-  if (m) return { sourceLabel: 'Kungal', id: `#${m[1]}` }
-  m = raw.match(/touchgal\.(?:io|top|us)\/(?:galgame\/|patch\/)?([a-zA-Z0-9_-]{4,})/i)
-  if (m && !['search', 'login', 'register', 'about', 'api', 'home'].includes(m[1].toLowerCase())) {
-    return { sourceLabel: 'TouchGal', id: m[1] }
-  }
-  m = raw.match(/ymgal\.games\/(GA\d+)/i) || raw.match(/^(GA\d+)$/i)
-  if (m) return { sourceLabel: 'YMGal', id: m[1].toUpperCase() }
-  m = raw.match(/dlsite\.com\/[^\s]*?\b((?:RJ|VJ|BJ)\d{4,10})\b/i) || raw.match(/^((?:RJ|VJ|BJ)\d{4,10})$/i)
-  if (m) return { sourceLabel: 'DLsite', id: m[1].toUpperCase() }
-  m = raw.match(/vndb\.org\/(v\d+)/i) || raw.match(/^(v\d+)$/i)
-  if (m) return { sourceLabel: 'VNDB', id: m[1].toLowerCase() }
-  m = raw.match(/(?:bgm\.tv|bangumi\.tv|chii\.in)\/subject\/(\d+)/i)
-  if (m) return { sourceLabel: 'Bangumi', id: `#${m[1]}` }
-  m =
-    raw.match(/(?:store\.steampowered\.com|steamcommunity\.com)\/app\/(\d+)/i) ||
-    raw.match(/^steam:\/\/(?:run|rungameid|store)\/(\d+)/i) ||
-    raw.match(/^(\d{4,9})$/)
-  if (m) return { sourceLabel: 'Steam', id: `AppID ${m[1]}` }
-  return null
-})
+const detectedDirectHint = computed(() => detectDirectScraperHint(keyword.value))
 
 // 预览微调状态
 const loadingDetail = ref(false)
@@ -161,8 +149,14 @@ const enrichLogos = ref<ScraperEnrichVisualItem[]>([])
 const enrichWarnings = ref<string[]>([])
 const enrichVisualTab = ref<'covers' | 'backgrounds' | 'logos'>('covers')
 const brokenEnrichImgs = ref<Set<string>>(new Set())
+const enrichProgress = reactive({ completed: 0, total: 0 })
+let enrichAbortController: AbortController | null = null
+let enrichSeq = 0
 
 function resetEnrichState() {
+  enrichAbortController?.abort()
+  enrichAbortController = null
+  enrichSeq++
   enrichOpenMode.value = null
   enrichLoading.value = false
   enrichLoaded.value = false
@@ -173,6 +167,8 @@ function resetEnrichState() {
   enrichWarnings.value = []
   enrichVisualTab.value = 'covers'
   brokenEnrichImgs.value = new Set()
+  enrichProgress.completed = 0
+  enrichProgress.total = 0
 }
 
 async function openEnrichDrawer(mode: 'description' | 'covers', forceReload = false) {
@@ -187,37 +183,122 @@ async function openEnrichDrawer(mode: 'description' | 'covers', forceReload = fa
   const d = previewDraft.value
   if (!d) return
 
-  enrichLoading.value = true
-  try {
-    const res = await scraperApi.enrich({
-      title: d.title,
-      original_title: d.sub_title,
-      aliases: d.aliases,
-      release_date: d.release_date,
-      source: d.primary_source,
-      source_id: d.primary_source_id,
-      external_ids: d.external_ids,
-      mode: 'all',
-    })
-    enrichDescriptions.value = res.descriptions || []
-    enrichCovers.value = res.covers || []
-    enrichBackgrounds.value = res.backgrounds || []
-    enrichLogos.value = res.logos || []
-    enrichWarnings.value = res.warnings || []
-    sgdbConfigured.value = Boolean(res.sgdb_configured)
-    enrichLoaded.value = true
+  enrichAbortController?.abort()
+  const controller = new AbortController()
+  enrichAbortController = controller
+  const seq = ++enrichSeq
 
-    // 自动收敛新发现的跨站 ID（不覆盖用户手动输入）
-    if (res.merged_external_ids) {
-      d.external_ids = { ...res.merged_external_ids, ...d.external_ids }
-      if (!d.bangumi_id && res.merged_external_ids.bangumi) {
-        d.bangumi_id = res.merged_external_ids.bangumi
-      }
+  enrichLoading.value = true
+  enrichLoaded.value = false
+  enrichDescriptions.value = []
+  enrichCovers.value = []
+  enrichBackgrounds.value = []
+  enrichLogos.value = []
+  enrichWarnings.value = []
+  enrichProgress.completed = 0
+  enrichProgress.total = 0
+
+  const payload = {
+    title: d.title,
+    original_title: d.sub_title,
+    aliases: d.aliases,
+    release_date: d.release_date,
+    source: d.primary_source,
+    source_id: d.primary_source_id,
+    external_ids: d.external_ids,
+    mode: 'all' as const,
+  }
+
+  try {
+    await scraperApi.enrichStream(
+      payload,
+      {
+        onMeta: (meta) => {
+          if (seq !== enrichSeq) return
+          sgdbConfigured.value = Boolean(meta.sgdb_configured)
+          enrichWarnings.value = meta.warnings || []
+          enrichProgress.total = meta.total_count || 0
+          enrichProgress.completed = 0
+        },
+        onChunk: (chunk) => {
+          if (seq !== enrichSeq) return
+          enrichProgress.completed = chunk.completed_count || 0
+          enrichProgress.total = chunk.total_count || enrichProgress.total
+          if (chunk.descriptions?.length) {
+            const mergedDescs = [...enrichDescriptions.value]
+            for (const item of chunk.descriptions) {
+              if (!mergedDescs.some((x) => x.source === item.source && x.source_id === item.source_id)) {
+                mergedDescs.push(item)
+              }
+            }
+            enrichDescriptions.value = sortEnrichDescriptions(mergedDescs)
+          }
+          if (chunk.covers?.length) {
+            const seen = new Set(enrichCovers.value.map((x) => x.url))
+            const next = [...enrichCovers.value, ...chunk.covers.filter((x) => x.url && !seen.has(x.url))]
+            enrichCovers.value = sortEnrichVisuals(next)
+          }
+          if (chunk.backgrounds?.length) {
+            const seen = new Set(enrichBackgrounds.value.map((x) => x.url))
+            const next = [...enrichBackgrounds.value, ...chunk.backgrounds.filter((x) => x.url && !seen.has(x.url))]
+            enrichBackgrounds.value = sortEnrichVisuals(next)
+          }
+          if (chunk.logos?.length) {
+            const seen = new Set(enrichLogos.value.map((x) => x.url))
+            const next = [...enrichLogos.value, ...chunk.logos.filter((x) => x.url && !seen.has(x.url))]
+            enrichLogos.value = sortEnrichVisuals(next)
+          }
+          if (chunk.merged_external_ids && previewDraft.value === d) {
+            d.external_ids = { ...chunk.merged_external_ids, ...d.external_ids }
+            if (!d.bangumi_id && chunk.merged_external_ids.bangumi) {
+              d.bangumi_id = chunk.merged_external_ids.bangumi
+            }
+          }
+        },
+        onDone: (done) => {
+          if (seq !== enrichSeq) return
+          sgdbConfigured.value = Boolean(done.sgdb_configured)
+          enrichWarnings.value = done.warnings || enrichWarnings.value
+          if (done.merged_external_ids && previewDraft.value === d) {
+            d.external_ids = { ...done.merged_external_ids, ...d.external_ids }
+            if (!d.bangumi_id && done.merged_external_ids.bangumi) {
+              d.bangumi_id = done.merged_external_ids.bangumi
+            }
+          }
+          enrichLoaded.value = true
+        },
+      },
+      controller.signal,
+    )
+    if (seq === enrichSeq) {
+      enrichLoaded.value = true
     }
   } catch (err) {
-    store.notify(err instanceof Error ? err.message : '跨源补全请求失败', 'warning')
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (seq !== enrichSeq) return
+    try {
+      const res = await scraperApi.enrich(payload)
+      if (seq !== enrichSeq) return
+      enrichDescriptions.value = res.descriptions || []
+      enrichCovers.value = res.covers || []
+      enrichBackgrounds.value = res.backgrounds || []
+      enrichLogos.value = res.logos || []
+      enrichWarnings.value = res.warnings || []
+      sgdbConfigured.value = Boolean(res.sgdb_configured)
+      enrichLoaded.value = true
+      if (res.merged_external_ids && previewDraft.value === d) {
+        d.external_ids = { ...res.merged_external_ids, ...d.external_ids }
+        if (!d.bangumi_id && res.merged_external_ids.bangumi) {
+          d.bangumi_id = res.merged_external_ids.bangumi
+        }
+      }
+    } catch (fallbackErr) {
+      store.notify(fallbackErr instanceof Error ? fallbackErr.message : '跨源补全请求失败', 'warning')
+    }
   } finally {
-    enrichLoading.value = false
+    if (seq === enrichSeq) {
+      enrichLoading.value = false
+    }
   }
 }
 
@@ -505,6 +586,24 @@ const autoScrapeOnBatch = ref(true)
 const scanCandidates = ref<
   (BatchScanCandidate & { selected: boolean; custom_title: string; chosen_exe: string })[]
 >([])
+const batchProgress = reactive<{
+  phase: 'scraping' | 'saving' | 'downloading' | ''
+  completed: number
+  total: number
+  currentTitle: string
+}>({
+  phase: '',
+  completed: 0,
+  total: 0,
+  currentTitle: '',
+})
+const batchPhaseLabel = computed(() => {
+  if (batchProgress.phase === 'scraping') return '正在并发刮削资料'
+  if (batchProgress.phase === 'saving') return '正在写入游戏库'
+  if (batchProgress.phase === 'downloading') return '正在下载封面与背景'
+  return '正在准备批量导入'
+})
+let batchAbortController: AbortController | null = null
 
 function extractYear(raw?: string): string {
   const m = (raw || '').match(/\d{4}/)
@@ -579,6 +678,12 @@ onMounted(() => {
   }
 })
 
+onBeforeUnmount(() => {
+  searchAbortController?.abort()
+  enrichAbortController?.abort()
+  batchAbortController?.abort()
+})
+
 function switchSourceFilter(srcId: string) {
   if (activeSourceFilter.value === srcId) return
   activeSourceFilter.value = srcId
@@ -591,32 +696,100 @@ function switchSourceFilter(srcId: string) {
 async function runSearch() {
   const q = keyword.value.trim()
   if (!q) return
+
+  searchAbortController?.abort()
+  const controller = new AbortController()
+  searchAbortController = controller
+  const seq = ++searchSeq
+
   searching.value = true
   searchedOnce.value = true
   previewDraft.value = null
   resetEnrichState()
+  searchResults.value = []
   brokenCardCovers.value = new Set()
   directMatchInfo.value = null
   sourceErrors.value = {}
+  searchProgress.completed = 0
+  searchProgress.total = 0
+
+  const opts = {
+    sources: activeSourceFilter.value === 'all' ? undefined : [activeSourceFilter.value],
+    limit: 18,
+  }
+
   try {
-    const res = await scraperApi.search(q, {
-      sources: activeSourceFilter.value === 'all' ? undefined : [activeSourceFilter.value],
-      limit: 18,
-    })
-    searchResults.value = res.items || []
-    directMatchInfo.value = res.direct_match || null
-    sourceErrors.value = res.source_errors || {}
-    sgdbConfigured.value = Boolean(res.sgdb_configured)
-    if (res.igdb_configured != null) {
-      igdbConfigured.value = Boolean(res.igdb_configured)
-    }
-    if (res.available_sources && res.available_sources.length > 0) {
-      availableSources.value = res.available_sources
-    }
+    await scraperApi.searchStream(
+      q,
+      opts,
+      {
+        onMeta: (meta) => {
+          if (seq !== searchSeq) return
+          directMatchInfo.value = meta.direct_match || null
+          sgdbConfigured.value = Boolean(meta.sgdb_configured)
+          if (meta.igdb_configured != null) {
+            igdbConfigured.value = Boolean(meta.igdb_configured)
+          }
+          if (meta.available_sources && meta.available_sources.length > 0) {
+            availableSources.value = meta.available_sources
+          }
+          searchProgress.total = meta.total_count || 0
+          searchProgress.completed = 0
+        },
+        onChunk: (chunk) => {
+          if (seq !== searchSeq) return
+          if (chunk.direct_match) {
+            directMatchInfo.value = chunk.direct_match
+          }
+          if (chunk.items && chunk.items.length > 0) {
+            searchResults.value = mergeAndSortSearchResults(searchResults.value, chunk.items, 18)
+          }
+          if (chunk.error) {
+            sourceErrors.value = {
+              ...sourceErrors.value,
+              [chunk.source]: chunk.error,
+            }
+          }
+          searchProgress.completed = chunk.completed_count || 0
+          searchProgress.total = chunk.total_count || searchProgress.total
+        },
+        onDone: (done) => {
+          if (seq !== searchSeq) return
+          if (done.source_errors) {
+            sourceErrors.value = done.source_errors
+          }
+          searchProgress.completed = done.completed_count || searchProgress.completed
+          searchProgress.total = done.total_count || searchProgress.total
+        },
+      },
+      controller.signal,
+    )
   } catch (err) {
-    store.notify(err instanceof Error ? err.message : '检索失败，请检查网络或代理设置', 'error')
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (seq !== searchSeq) return
+    try {
+      const res = await scraperApi.search(q, opts)
+      if (seq !== searchSeq) return
+      searchResults.value = res.items || []
+      directMatchInfo.value = res.direct_match || null
+      sourceErrors.value = res.source_errors || {}
+      sgdbConfigured.value = Boolean(res.sgdb_configured)
+      if (res.igdb_configured != null) {
+        igdbConfigured.value = Boolean(res.igdb_configured)
+      }
+      if (res.available_sources && res.available_sources.length > 0) {
+        availableSources.value = res.available_sources
+      }
+    } catch (fallbackErr) {
+      store.notify(
+        fallbackErr instanceof Error ? fallbackErr.message : '检索失败，请检查网络或代理设置',
+        'error',
+      )
+    }
   } finally {
-    searching.value = false
+    if (seq === searchSeq) {
+      searching.value = false
+    }
   }
 }
 
@@ -680,8 +853,13 @@ async function selectCandidate(item: ScrapedGameItem) {
   const normSrc = (item.source || '').trim().toLowerCase()
   const srcId = (item.source_id || item.external_id || '').trim()
 
-  // 直查结果本身已是完整详情，直接进入第二步预览确认
-  if (item.direct_hit) {
+  // 直查结果或已含完整简介/封面的源（VNDB / IGDB / TouchGal）直接进入第二步预览确认，跳过冗余请求
+  const hasCompleteInfo =
+    Boolean((item.description || item.synopsis || '').trim()) &&
+    Boolean((item.cover_url || '').trim()) &&
+    ['vndb', 'igdb', 'touchgal'].includes(normSrc)
+
+  if (item.direct_hit || hasCompleteInfo) {
     matchedSources.value = normSrc ? [normSrc] : []
     buildDraftFromItem(item)
     return
@@ -877,31 +1055,76 @@ async function submitBatchImport() {
     store.notify('请至少勾选一款待导入的游戏', 'warning')
     return
   }
+  const payloadItems = chosen.map((c) => ({
+    title: c.custom_title.trim() || c.clean_title,
+    folder_path: c.folder_path,
+    exe_path: c.chosen_exe,
+    launch_mode: 'direct',
+    save_dir: c.detected_save_dir,
+    screenshot_dir: c.detected_screenshot_dir,
+    edition: 'collector',
+  }))
+
+  batchAbortController?.abort()
+  const controller = new AbortController()
+  batchAbortController = controller
+
   batchImporting.value = true
+  batchProgress.phase = ''
+  batchProgress.completed = 0
+  batchProgress.total = payloadItems.length
+  batchProgress.currentTitle = ''
+
+  let res: BatchImportStreamDone | null = null
   try {
-    const res = await libraryApi.batchImport(
-      chosen.map((c) => ({
-        title: c.custom_title.trim() || c.clean_title,
-        folder_path: c.folder_path,
-        exe_path: c.chosen_exe,
-        launch_mode: 'direct',
-        save_dir: c.detected_save_dir,
-        screenshot_dir: c.detected_screenshot_dir,
-        edition: 'collector',
-      })),
+    await libraryApi.batchImportStream(
+      payloadItems,
       autoScrapeOnBatch.value,
+      {
+        onMeta: (meta) => {
+          batchProgress.total = meta.total || payloadItems.length
+          batchProgress.completed = 0
+        },
+        onChunk: (chunk) => {
+          batchProgress.phase = chunk.phase
+          batchProgress.completed = chunk.completed || 0
+          batchProgress.total = chunk.total || batchProgress.total
+          batchProgress.currentTitle = chunk.current_title || ''
+        },
+        onDone: (done) => {
+          res = done
+        },
+      },
+      controller.signal,
     )
-    await store.refreshGames()
-    if (res.imported_ids.length > 0) {
-      await store.selectGame(res.imported_ids[res.imported_ids.length - 1], { switchToDetail: true })
-    }
-    store.notify(`批量导入完成：成功入库 ${res.imported_count} 款游戏`, 'success')
-    store.showImportModal = false
   } catch (err) {
-    store.notify(err instanceof Error ? err.message : '批量导入失败', 'error')
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return
+    }
+    try {
+      res = await libraryApi.batchImport(payloadItems, autoScrapeOnBatch.value)
+    } catch (fallbackErr) {
+      store.notify(fallbackErr instanceof Error ? fallbackErr.message : '批量导入失败', 'error')
+      return
+    }
   } finally {
     batchImporting.value = false
+    if (batchAbortController === controller) {
+      batchAbortController = null
+    }
   }
+
+  if (!res) {
+    store.notify('批量导入流未返回完成结果，请刷新游戏库确认', 'warning')
+    return
+  }
+  const doneRes: BatchImportStreamDone = res
+  await store.refreshGames()
+  if (doneRes.imported_ids.length > 0) {
+    await store.selectGame(doneRes.imported_ids[doneRes.imported_ids.length - 1], { switchToDetail: true })
+  }
+  store.notify(`批量导入完成：成功入库 ${doneRes.imported_count} 款游戏`, 'success')
+  store.showImportModal = false
 }
 
 async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe') {
@@ -1000,6 +1223,15 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
             </div>
           </div>
 
+          <!-- 流式渐进拉取状态条 -->
+          <div v-if="searching && searchProgress.total > 0 && !previewDraft && !loadingDetail" class="stream-progress-bar">
+            <div class="spinner small" />
+            <span class="tabular-nums">
+              正在流式拉取数据源 ({{ searchProgress.completed }}/{{ searchProgress.total }})…
+              <template v-if="searchResults.length > 0">已展示首批结果，可直接点击进入</template>
+            </span>
+          </div>
+
           <!-- 非阻塞部分源异常提示 -->
           <div v-if="sourceErrorSummary && !previewDraft && !loadingDetail" class="partial-error-bar">
             部分源暂未响应：{{ sourceErrorSummary }}（其余数据源已正常返回）
@@ -1087,7 +1319,21 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
 
             <!-- 跨源补全展开面板 -->
             <div v-if="enrichOpenMode" class="enrich-drawer">
-              <div v-if="enrichLoading" class="enrich-loading">
+              <div v-if="enrichLoading && enrichProgress.total > 0" class="stream-progress-bar compact">
+                <div class="spinner small" />
+                <span class="tabular-nums">
+                  正在并发补全数据源 ({{ enrichProgress.completed }}/{{ enrichProgress.total }})…
+                </span>
+              </div>
+
+              <div
+                v-if="
+                  enrichLoading &&
+                  ((enrichOpenMode === 'description' && enrichDescriptions.length === 0) ||
+                    (enrichOpenMode === 'covers' && activeEnrichVisuals.length === 0))
+                "
+                class="enrich-loading"
+              >
                 <div class="spinner small" />
                 <span>正在检索其他数据源…</span>
               </div>
@@ -1581,19 +1827,19 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
           <!-- 第一步：多源候选卡片列表 -->
           <div v-else class="candidate-grid">
             <button
-              v-for="(item, idx) in searchResults"
-              :key="`${item.source}-${item.source_id || item.external_id}-${idx}`"
+              v-for="item in searchResults"
+              :key="searchCardKey(item)"
               class="candidate-card"
               :class="{ 'in-library': item.already_in_library, 'direct-hit': item.direct_hit }"
               @click="selectCandidate(item)"
             >
               <div class="cand-cover">
                 <img
-                  v-if="item.cover_url && !brokenCardCovers.has(`${item.source}-${item.source_id || item.external_id}-${idx}`)"
+                  v-if="item.cover_url && !brokenCardCovers.has(searchCardKey(item))"
                   :src="assetProxyUrl(item.cover_url)"
                   alt=""
                   loading="lazy"
-                  @error="markCardCoverBroken(`${item.source}-${item.source_id || item.external_id}-${idx}`)"
+                  @error="markCardCoverBroken(searchCardKey(item))"
                 />
                 <span v-else class="cand-no-img">{{ formatSourceLabel(item.source) }}</span>
                 <span class="cand-source" :class="sourceBadgeClass(item.source)">
@@ -1780,10 +2026,17 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
                 >
                   {{
                     batchImporting
-                      ? '正在批量导入…'
+                      ? `${batchPhaseLabel} (${batchProgress.completed}/${batchProgress.total})`
                       : `导入已选 (${scanCandidates.filter((c) => c.selected).length})`
                   }}
                 </button>
+              </div>
+
+              <div v-if="batchImporting && batchProgress.total > 0" class="stream-progress-bar compact">
+                <div class="spinner small" />
+                <span class="tabular-nums">
+                  {{ batchPhaseLabel }} ({{ batchProgress.completed }}/{{ batchProgress.total }})<template v-if="batchProgress.currentTitle">：{{ batchProgress.currentTitle }}</template>
+                </span>
               </div>
 
               <div v-for="c in scanCandidates" :key="c.folder_path" class="batch-row">
@@ -3111,6 +3364,31 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
   color: #f5f5f7;
   font-size: 10px;
   font-weight: 500;
+}
+
+.stream-progress-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.stream-progress-bar.compact {
+  margin-bottom: 8px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+.spinner.small {
+  width: 13px;
+  height: 13px;
+  border-width: 1.8px;
 }
 
 @media (max-width: 720px) {

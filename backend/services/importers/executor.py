@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
@@ -359,14 +360,18 @@ async def execute_external_import(
                     existing.media.exe_path = cand.executable_path.strip()
 
                 if not (existing.media.cover_path or "").strip() and cand.cover_path:
-                    copied_cover = copy_external_image_to_tsumugi(existing.id, "cover", cand.cover_path)
+                    copied_cover = await asyncio.to_thread(
+                        copy_external_image_to_tsumugi, existing.id, "cover", cand.cover_path
+                    )
                     if copied_cover:
                         existing.media.cover_path = copied_cover["path"]
                         if copied_cover.get("thumb_path"):
                             existing.media.cover_thumb_path = copied_cover["thumb_path"]
 
                 if not (existing.media.hero_bg_path or "").strip() and cand.background_path:
-                    copied_bg = copy_external_image_to_tsumugi(existing.id, "hero", cand.background_path)
+                    copied_bg = await asyncio.to_thread(
+                        copy_external_image_to_tsumugi, existing.id, "hero", cand.background_path
+                    )
                     if copied_bg:
                         existing.media.hero_bg_path = copied_bg["path"]
 
@@ -419,14 +424,18 @@ async def execute_external_import(
 
             # 独立拷贝本地封面与背景图至 data/assets/{game.id}/
             if cand.cover_path:
-                copied_cover = copy_external_image_to_tsumugi(game.id, "cover", cand.cover_path)
+                copied_cover = await asyncio.to_thread(
+                    copy_external_image_to_tsumugi, game.id, "cover", cand.cover_path
+                )
                 if copied_cover:
                     game.media.cover_path = copied_cover["path"]
                     if copied_cover.get("thumb_path"):
                         game.media.cover_thumb_path = copied_cover["thumb_path"]
 
             if cand.background_path:
-                copied_bg = copy_external_image_to_tsumugi(game.id, "hero", cand.background_path)
+                copied_bg = await asyncio.to_thread(
+                    copy_external_image_to_tsumugi, game.id, "hero", cand.background_path
+                )
                 if copied_bg:
                     game.media.hero_bg_path = copied_bg["path"]
 

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { assetProxyUrl, assetUrl, scraperApi } from '@/api/client'
 import { useLibraryStore } from '@/stores/library'
 import { useTaskStore } from '@/stores/tasks'
 import type { AssetCandidate, Game, MediaSaveMode, PickerAssetType } from '@/types'
+import { mergeAssetItems } from '@/utils/scraperStreamHelpers'
 
 const props = defineProps<{
   game: Game
@@ -91,8 +92,10 @@ const sgdbConfigured = ref(Boolean(store.settings.api_keys?.steamgriddb))
 const applyingId = ref('')
 const brokenIds = ref<Set<string>>(new Set())
 const loadedDims = ref<Record<string, { width: number; height: number }>>({})
+const streamProgress = reactive({ completed: 0, total: 0 })
 
 let searchSeq = 0
+let searchAbortController: AbortController | null = null
 
 const LOCAL_COVER_URL = 'local://cover'
 
@@ -176,27 +179,93 @@ async function runSearch() {
       ? (props.game.title || '').trim()
       : (props.game.sub_title || '').trim()
 
+  searchAbortController?.abort()
+  const controller = new AbortController()
+  searchAbortController = controller
+
   const seq = ++searchSeq
   loading.value = true
   searchedOnce.value = true
+  items.value = []
+  warnings.value = []
+  steamEmpty.value = false
   brokenIds.value = new Set()
   loadedDims.value = {}
+  streamProgress.completed = 0
+  streamProgress.total = 0
+
+  const opts = {
+    steam_appid: steamAppId,
+    alt_title: altTitle,
+  }
+
   try {
-    const res = await scraperApi.searchAssets(props.assetType, q, selectedSource.value, {
-      steam_appid: steamAppId,
-      alt_title: altTitle,
-    })
-    if (seq !== searchSeq) return
-    items.value = res.items || []
-    steamEmpty.value = Boolean(res.steam_empty)
-    warnings.value = res.warnings || []
-    sgdbConfigured.value = Boolean(res.sgdb_configured)
+    await scraperApi.searchAssetsStream(
+      props.assetType,
+      q,
+      selectedSource.value,
+      opts,
+      {
+        onMeta: (meta) => {
+          if (seq !== searchSeq) return
+          sgdbConfigured.value = Boolean(meta.sgdb_configured)
+          streamProgress.total = meta.total_count || 0
+          streamProgress.completed = 0
+        },
+        onChunk: (chunk) => {
+          if (seq !== searchSeq) return
+          if ((chunk.new_items && chunk.new_items.length > 0) || (chunk.updated_items && chunk.updated_items.length > 0)) {
+            items.value = mergeAssetItems(
+              items.value,
+              chunk.new_items || [],
+              chunk.updated_items || [],
+              isHeroMode.value,
+            )
+          }
+          if (chunk.warnings && chunk.warnings.length > 0) {
+            const mergedWarns = [...warnings.value]
+            for (const w of chunk.warnings) {
+              if (w && !mergedWarns.includes(w)) mergedWarns.push(w)
+            }
+            warnings.value = mergedWarns
+          }
+          if (chunk.steam_empty !== undefined) {
+            steamEmpty.value = Boolean(chunk.steam_empty)
+          }
+          streamProgress.completed = chunk.completed_count || 0
+          streamProgress.total = chunk.total_count || streamProgress.total
+        },
+        onDone: (done) => {
+          if (seq !== searchSeq) return
+          if (done.warnings && done.warnings.length > 0) {
+            warnings.value = done.warnings
+          }
+          if (done.steam_empty !== undefined) {
+            steamEmpty.value = Boolean(done.steam_empty)
+          }
+          streamProgress.completed = done.completed_count || streamProgress.completed
+          streamProgress.total = done.total_count || streamProgress.total
+        },
+      },
+      controller.signal,
+    )
   } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
     if (seq !== searchSeq) return
-    items.value = []
-    steamEmpty.value = false
-    warnings.value = []
-    store.notify(err instanceof Error ? err.message : '在线检索失败', 'warning')
+    try {
+      const res = await scraperApi.searchAssets(props.assetType, q, selectedSource.value, opts)
+      if (seq !== searchSeq) return
+      items.value = res.items || []
+      steamEmpty.value = Boolean(res.steam_empty)
+      warnings.value = res.warnings || []
+      sgdbConfigured.value = Boolean(res.sgdb_configured)
+    } catch (fallbackErr) {
+      if (seq !== searchSeq) return
+      items.value = []
+      steamEmpty.value = false
+      warnings.value = []
+      store.notify(fallbackErr instanceof Error ? fallbackErr.message : '在线检索失败', 'warning')
+    }
   } finally {
     if (seq === searchSeq) {
       loading.value = false
@@ -334,6 +403,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  searchAbortController?.abort()
   window.removeEventListener('keydown', handleKeydown, true)
 })
 </script>
@@ -443,8 +513,15 @@ onBeforeUnmount(() => {
           <span>查找</span>
         </div>
 
-        <!-- 骨架加载态 -->
-        <div v-if="loading" class="candidate-grid" :class="gridModeClass">
+        <div v-if="loading && streamProgress.total > 0 && displayItems.length > 0" class="stream-progress-bar">
+          <span class="stream-dot" />
+          <span class="tabular-nums">
+            已拉取 {{ streamProgress.completed }}/{{ streamProgress.total }} 源，其余图源加载中…
+          </span>
+        </div>
+
+        <!-- 骨架加载态（首源未到时展示） -->
+        <div v-if="loading && displayItems.length === 0" class="candidate-grid" :class="gridModeClass">
           <div
             v-for="n in skeletonCount"
             :key="n"
@@ -1136,5 +1213,38 @@ onBeforeUnmount(() => {
   background: rgba(244, 244, 245, 0.92);
   color: #0a0a0c;
   font-weight: 600;
+}
+
+.stream-progress-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.stream-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f4f4f5;
+  animation: streamPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes streamPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
 }
 </style>

@@ -4,11 +4,17 @@ import type {
   AssetApplyPayload,
   AssetApplyResponse,
   AssetSearchResponse,
+  AssetSearchStreamChunk,
+  AssetSearchStreamDone,
+  AssetSearchStreamMeta,
   BackupItem,
   BangumiMeResponse,
   BangumiSyncPayload,
   BangumiSyncResponse,
   BatchImportItemPayload,
+  BatchImportStreamChunk,
+  BatchImportStreamDone,
+  BatchImportStreamMeta,
   BatchScanCandidate,
   ClearThumbsResponse,
   CollectionItem,
@@ -45,8 +51,14 @@ import type {
   ScraperAggregateResponse,
   ScraperCategory,
   ScraperEnrichResponse,
+  ScraperEnrichStreamChunk,
+  ScraperEnrichStreamDone,
+  ScraperEnrichStreamMeta,
   ScraperImportPayload,
   ScraperSearchResponse,
+  ScraperSearchStreamChunk,
+  ScraperSearchStreamDone,
+  ScraperSearchStreamMeta,
   ScraperSettingsResponse,
   ScraperSettingsUpdatePayload,
   ScraperSourceDescriptor,
@@ -58,6 +70,7 @@ import type {
   TimeLedgerResponse,
   UpdateCheckResponse,
 } from '@/types'
+import { consumeSseBlocks, parseSseBlock } from '@/utils/scraperStreamHelpers'
 
 export class ApiError extends Error {
   status: number
@@ -97,6 +110,86 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     throw new ApiError(detail, res.status, code)
   }
   return (await res.json()) as T
+}
+
+export interface SseStreamHandlers<TMeta, TChunk, TDone> {
+  onMeta?: (data: TMeta) => void
+  onChunk?: (data: TChunk) => void
+  onDone?: (data: TDone) => void
+}
+
+async function streamSse<TMeta, TChunk, TDone>(
+  url: string,
+  options: RequestInit,
+  handlers: SseStreamHandlers<TMeta, TChunk, TDone>,
+): Promise<void> {
+  const isFormData = options.body instanceof FormData
+  const headers: Record<string, string> = {
+    Accept: 'text/event-stream',
+  }
+  if (options.body && !isFormData) {
+    headers['Content-Type'] = 'application/json'
+  }
+  if (options.headers) {
+    Object.assign(headers, options.headers)
+  }
+
+  const res = await fetch(url, { ...options, headers })
+  if (!res.ok) {
+    let detail = `请求失败 (${res.status})`
+    let code: string | undefined
+    try {
+      const errBody = await res.json()
+      if (typeof errBody?.code === 'string') {
+        code = errBody.code
+      }
+      if (errBody?.detail) {
+        detail = typeof errBody.detail === 'string' ? errBody.detail : JSON.stringify(errBody.detail)
+      }
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, res.status, code)
+  }
+
+  if (!res.body) {
+    throw new Error('浏览器不支持流式响应读取')
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  const dispatchBlock = (rawBlock: string) => {
+    const parsed = parseSseBlock(rawBlock)
+    if (!parsed) return
+    if (parsed.event === 'meta') {
+      handlers.onMeta?.(parsed.data as TMeta)
+    } else if (parsed.event === 'chunk') {
+      handlers.onChunk?.(parsed.data as TChunk)
+    } else if (parsed.event === 'done') {
+      handlers.onDone?.(parsed.data as TDone)
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const { blocks, rest } = consumeSseBlocks(buffer)
+      buffer = rest
+      for (const block of blocks) {
+        dispatchBlock(block)
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim()) {
+      dispatchBlock(buffer)
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 export function assetUrl(relOrUrl?: string | null, cacheBust?: string | number): string {
@@ -327,12 +420,13 @@ export const tasksApi = {
 }
 
 export const gamesApi = {
-  list: (params?: { status?: string; collection_id?: number; tag?: string; q?: string }) => {
+  list: (params?: { status?: string; collection_id?: number; tag?: string; q?: string; compact?: boolean }) => {
     const qs = new URLSearchParams()
     if (params?.status && params.status !== 'all') qs.set('status', params.status)
     if (params?.collection_id != null) qs.set('collection_id', String(params.collection_id))
     if (params?.tag) qs.set('tag', params.tag)
     if (params?.q) qs.set('q', params.q)
+    if (params?.compact) qs.set('compact', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<Game[]>(`/api/games${suffix}`)
   },
@@ -565,6 +659,39 @@ export const scraperApi = {
     }
     return request<ScraperSearchResponse>(`/api/scraper/search?${qs.toString()}`)
   },
+  searchStream: (
+    q: string,
+    sourceOrOpts:
+      | string
+      | {
+          category?: ScraperCategory
+          sources?: string[]
+          limit?: number
+        } = 'aggregated',
+    handlers: SseStreamHandlers<ScraperSearchStreamMeta, ScraperSearchStreamChunk, ScraperSearchStreamDone>,
+    signal?: AbortSignal,
+    limit = 15,
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('q', q)
+    if (typeof sourceOrOpts === 'string') {
+      qs.set('source', sourceOrOpts)
+      qs.set('limit', String(limit))
+    } else {
+      if (sourceOrOpts.category) qs.set('category', sourceOrOpts.category)
+      if (sourceOrOpts.sources && sourceOrOpts.sources.length > 0) {
+        for (const s of sourceOrOpts.sources) {
+          qs.append('sources', s)
+        }
+      }
+      qs.set('limit', String(sourceOrOpts.limit ?? limit))
+    }
+    return streamSse<ScraperSearchStreamMeta, ScraperSearchStreamChunk, ScraperSearchStreamDone>(
+      `/api/scraper/search/stream?${qs.toString()}`,
+      { method: 'GET', signal },
+      handlers,
+    )
+  },
   detail: (source: string, externalId: string) =>
     request<ScrapedGameItem>(
       `/api/scraper/detail/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}`,
@@ -584,6 +711,30 @@ export const scraperApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  enrichStream: (
+    payload: {
+      title: string
+      original_title?: string
+      aliases?: string[]
+      release_date?: string
+      source?: string
+      source_id?: string
+      external_ids?: Record<string, string>
+      target_sources?: string[]
+      mode?: 'all' | 'description' | 'covers'
+    },
+    handlers: SseStreamHandlers<ScraperEnrichStreamMeta, ScraperEnrichStreamChunk, ScraperEnrichStreamDone>,
+    signal?: AbortSignal,
+  ) =>
+    streamSse<ScraperEnrichStreamMeta, ScraperEnrichStreamChunk, ScraperEnrichStreamDone>(
+      '/api/scraper/enrich/stream',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      },
+      handlers,
+    ),
   aggregate: (keyword: string, externalIds: Record<string, string> = {}, preferredSource = '') =>
     request<ScraperAggregateResponse>('/api/scraper/aggregate', {
       method: 'POST',
@@ -645,6 +796,26 @@ export const scraperApi = {
     if (opts?.alt_title) qs.set('alt_title', opts.alt_title)
     return request<AssetSearchResponse>(`/api/scraper/assets/search?${qs.toString()}`)
   },
+  searchAssetsStream: (
+    assetType: PickerAssetType,
+    q: string,
+    source = 'all',
+    opts: { steam_appid?: string; alt_title?: string } | undefined,
+    handlers: SseStreamHandlers<AssetSearchStreamMeta, AssetSearchStreamChunk, AssetSearchStreamDone>,
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('asset_type', assetType)
+    qs.set('q', q)
+    qs.set('source', source)
+    if (opts?.steam_appid) qs.set('steam_appid', opts.steam_appid)
+    if (opts?.alt_title) qs.set('alt_title', opts.alt_title)
+    return streamSse<AssetSearchStreamMeta, AssetSearchStreamChunk, AssetSearchStreamDone>(
+      `/api/scraper/assets/search/stream?${qs.toString()}`,
+      { method: 'GET', signal },
+      handlers,
+    )
+  },
   applyAsset: (gameId: number, payload: AssetApplyPayload) =>
     request<AssetApplyResponse>(`/api/scraper/assets/apply/${gameId}`, {
       method: 'POST',
@@ -688,6 +859,21 @@ export const libraryApi = {
     request<{ imported_count: number; imported_ids: number[]; errors: { title: string; error: string }[] }>(
       '/api/library/batch-import',
       { method: 'POST', body: JSON.stringify({ items, auto_scrape: autoScrape }) },
+    ),
+  batchImportStream: (
+    items: BatchImportItemPayload[],
+    autoScrape = true,
+    handlers: SseStreamHandlers<BatchImportStreamMeta, BatchImportStreamChunk, BatchImportStreamDone>,
+    signal?: AbortSignal,
+  ) =>
+    streamSse<BatchImportStreamMeta, BatchImportStreamChunk, BatchImportStreamDone>(
+      '/api/library/batch-import/stream',
+      {
+        method: 'POST',
+        body: JSON.stringify({ items, auto_scrape: autoScrape }),
+        signal,
+      },
+      handlers,
     ),
   listBackups: (gameId: number) =>
     request<{ game_id: number; items: BackupItem[] }>(`/api/library/backups/${gameId}`),

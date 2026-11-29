@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -287,36 +288,62 @@ class DLsiteScraper(BaseScraper):
 
         sections = _sections_for_code(code)
         async with self._build_client(headers=self._headers(), cookies=self._cookies()) as client:
-            # 1. 优先调用 DLsite Product Info JSON 接口（尝试 zh_CN 与 ja_JP）
-            for section in sections:
-                for locale in ("zh_CN", "ja_JP"):
-                    api_url = f"{DLSITE_BASE_URL}/{section}/api/=/product.json"
-                    try:
-                        resp = await client.get(api_url, params={"workno": code, "locale": locale})
-                        if resp.status_code != 200:
-                            continue
-                        payload = resp.json()
-                        info: dict[str, Any] | None = None
-                        if isinstance(payload, list) and payload and isinstance(payload[0], dict):
-                            info = payload[0]
-                        elif isinstance(payload, dict) and (payload.get("work_name") or payload.get("workno")):
-                            info = payload
-                        if info:
-                            return self._parse_product_json(info, code, section)
-                    except Exception as exc:
-                        logger.debug("DLsite JSON %s (%s) failed for %s: %s", section, locale, code, exc)
+            async def _fetch_json(section: str, locale: str) -> ScraperGameDetail | None:
+                api_url = f"{DLSITE_BASE_URL}/{section}/api/=/product.json"
+                try:
+                    resp = await client.get(api_url, params={"workno": code, "locale": locale})
+                    if resp.status_code != 200:
+                        return None
+                    payload = resp.json()
+                    info: dict[str, Any] | None = None
+                    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                        info = payload[0]
+                    elif isinstance(payload, dict) and (payload.get("work_name") or payload.get("workno")):
+                        info = payload
+                    if info:
+                        return self._parse_product_json(info, code, section)
+                except Exception as exc:
+                    logger.debug("DLsite JSON %s (%s) failed for %s: %s", section, locale, code, exc)
+                return None
 
-            # 2. 页面元数据 HTML 兜底
-            for section in sections[:2]:
+            # 1. 先查最常命中的首选分区 zh_CN；未命中时并发探测剩余分区与日文区
+            first_hit = await _fetch_json(sections[0], "zh_CN")
+            if first_hit is not None:
+                return first_hit
+
+            remaining_pairs = [
+                (sec, loc)
+                for sec in sections
+                for loc in ("zh_CN", "ja_JP")
+                if not (sec == sections[0] and loc == "zh_CN")
+            ]
+            if remaining_pairs:
+                outcomes = await asyncio.gather(
+                    *[_fetch_json(sec, loc) for sec, loc in remaining_pairs],
+                    return_exceptions=True,
+                )
+                for out in outcomes:
+                    if isinstance(out, ScraperGameDetail):
+                        return out
+
+            # 2. 页面元数据 HTML 并发兜底
+            async def _fetch_html(section: str) -> ScraperGameDetail | None:
                 page_url = f"{DLSITE_BASE_URL}/{section}/work/=/product_id/{code}.html"
                 try:
                     resp = await client.get(page_url)
                     if resp.status_code == 200 and resp.text:
-                        parsed = self._parse_html_page(resp.text, code, section)
-                        if parsed:
-                            return parsed
+                        return self._parse_html_page(resp.text, code, section)
                 except Exception as exc:
                     logger.debug("DLsite HTML fallback failed for %s: %s", code, exc)
+                return None
+
+            html_outcomes = await asyncio.gather(
+                *[_fetch_html(sec) for sec in sections[:2]],
+                return_exceptions=True,
+            )
+            for out in html_outcomes:
+                if isinstance(out, ScraperGameDetail):
+                    return out
 
         return None
 
@@ -336,9 +363,10 @@ class DLsiteScraper(BaseScraper):
         seen_codes: set[str] = set()
 
         async with self._build_client(headers=self._headers(), cookies=self._cookies()) as client:
-            # 1. DLsite Suggest JSON 检索（响应快、结构化程度高）
+            # 1. DLsite Suggest JSON 并发检索（响应快、结构化程度高）
             sites = ("adult-jp", "general-jp") if self.allow_nsfw else ("general-jp",)
-            for site in sites:
+
+            async def _fetch_suggest(site: str) -> tuple[str, list[Any]]:
                 try:
                     resp = await client.get(
                         DLSITE_SUGGEST_URL,
@@ -350,42 +378,51 @@ class DLsiteScraper(BaseScraper):
                         },
                     )
                     if resp.status_code != 200:
-                        continue
+                        return site, []
                     data = resp.json()
                     works = data.get("work") if isinstance(data, dict) else []
-                    for w in works or []:
-                        if not isinstance(w, dict):
-                            continue
-                        workno = str(w.get("workno") or "").strip().upper()
-                        if not workno or workno in seen_codes or not _DLSITE_CODE_RE.match(workno):
-                            continue
-                        seen_codes.add(workno)
-                        section = _sections_for_code(workno)[0]
-                        is_nsfw = site == "adult-jp"
-                        title = str(w.get("work_name") or workno).strip()
-                        maker = str(w.get("maker_name") or "").strip()
-                        work_type = str(w.get("work_type") or "").strip()
-                        tags = [work_type] if work_type else []
-                        results.append(
-                            ScraperSearchResult(
-                                source=self.source_id,
-                                source_id=workno,
-                                source_url=f"{DLSITE_BASE_URL}/{section}/work/=/product_id/{workno}.html",
-                                title=title,
-                                original_title=title,
-                                developers=split_entity_names(maker),
-                                tags=tags,
-                                cover_url=_derive_cover_url(workno) if (self.allow_nsfw or not is_nsfw) else "",
-                                external_ids=normalize_external_ids({"dlsite": workno}),
-                                is_nsfw=is_nsfw,
-                            )
-                        )
-                        if len(results) >= capped:
-                            return results
+                    return site, (works if isinstance(works, list) else [])
                 except Exception as exc:
                     logger.debug("DLsite suggest (%s) failed for %r: %s", site, q, exc)
+                    return site, []
 
-            # 2. 若 Suggest 结果不足，回退到 DLsite 搜索结果页提取作品编号
+            if len(sites) > 1:
+                suggest_batches = await asyncio.gather(*[_fetch_suggest(s) for s in sites])
+            else:
+                suggest_batches = [await _fetch_suggest(sites[0])]
+
+            for site, works in suggest_batches:
+                for w in works:
+                    if not isinstance(w, dict):
+                        continue
+                    workno = str(w.get("workno") or "").strip().upper()
+                    if not workno or workno in seen_codes or not _DLSITE_CODE_RE.match(workno):
+                        continue
+                    seen_codes.add(workno)
+                    section = _sections_for_code(workno)[0]
+                    is_nsfw = site == "adult-jp"
+                    title = str(w.get("work_name") or workno).strip()
+                    maker = str(w.get("maker_name") or "").strip()
+                    work_type = str(w.get("work_type") or "").strip()
+                    tags = [work_type] if work_type else []
+                    results.append(
+                        ScraperSearchResult(
+                            source=self.source_id,
+                            source_id=workno,
+                            source_url=f"{DLSITE_BASE_URL}/{section}/work/=/product_id/{workno}.html",
+                            title=title,
+                            original_title=title,
+                            developers=split_entity_names(maker),
+                            tags=tags,
+                            cover_url=_derive_cover_url(workno) if (self.allow_nsfw or not is_nsfw) else "",
+                            external_ids=normalize_external_ids({"dlsite": workno}),
+                            is_nsfw=is_nsfw,
+                        )
+                    )
+                    if len(results) >= capped:
+                        return results
+
+            # 2. 若 Suggest 结果不足，回退到 DLsite 搜索结果页提取作品编号并并发拉取详情
             if not results:
                 section = "maniax" if self.allow_nsfw else "home"
                 search_url = (
@@ -403,10 +440,14 @@ class DLsiteScraper(BaseScraper):
                                 found_codes.append(c)
                             if len(found_codes) >= min(capped, 5):
                                 break
-                        for code in found_codes:
-                            detail = await self.get_detail(code)
-                            if detail:
-                                results.append(detail)
+                        if found_codes:
+                            details = await asyncio.gather(
+                                *[self.get_detail(code) for code in found_codes],
+                                return_exceptions=True,
+                            )
+                            for detail in details:
+                                if isinstance(detail, ScraperGameDetail):
+                                    results.append(detail)
                 except Exception as exc:
                     logger.debug("DLsite FSR search failed for %r: %s", q, exc)
 

@@ -49,6 +49,13 @@ from backend.services.thumbnail_service import (
 
 router = APIRouter(prefix="/api/games", tags=["games"])
 
+
+def _invalidate_backdrop_cache() -> None:
+    from backend.api.media import invalidate_backdrop_cache
+
+    invalidate_backdrop_cache()
+
+
 STATUS_QUERY_EQUIVALENTS: dict[str, tuple[str, ...]] = {
     "unplayed": ("unplayed", "todo"),
     "todo": ("todo", "unplayed"),
@@ -255,6 +262,7 @@ async def list_games(
     collection_id: int | None = Query(None, description="按系列合集/分组 ID 筛选"),
     tag: str | None = Query(None, description="按标签筛选"),
     q: str | None = Query(None, description="按标题、原名、开发者、发行商、拼音首字母模糊搜索"),
+    compact: bool = Query(False, description="轻量列表模式：截断超长简介以减少列表响应体积"),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Game).options(selectinload(Game.media), selectinload(Game.play_record))
@@ -307,12 +315,13 @@ async def list_games(
     ).all()
     notes_count_map = {int(gid): int(cnt) for gid, cnt in note_counts_rows}
 
-    return [
-        GameOut.model_validate(g).model_copy(
-            update={"notes_count": notes_count_map.get(g.id, 0)}
-        )
-        for g in games
-    ]
+    results: list[GameOut] = []
+    for g in games:
+        updates: dict[str, Any] = {"notes_count": notes_count_map.get(g.id, 0)}
+        if compact and g.synopsis and len(g.synopsis) > 200:
+            updates["synopsis"] = f"{g.synopsis[:199].rstrip()}…"
+        results.append(GameOut.model_validate(g).model_copy(update=updates))
+    return results
 
 
 @router.post("", response_model=GameOut)
@@ -347,6 +356,7 @@ async def create_game(payload: GameCreate, db: AsyncSession = Depends(get_db)):
     await db.flush()
     await _set_last_active_game(db, game.id)
     await db.commit()
+    _invalidate_backdrop_cache()
 
     created = await _load_game_full(db, game.id)
     assert created is not None
@@ -434,6 +444,7 @@ async def update_game(
                 game.media.bgm_mode = "download"
 
     await db.commit()
+    _invalidate_backdrop_cache()
     refreshed = await _load_game_full(db, game_id)
     assert refreshed is not None
     return await _serialize_game_detail(db, refreshed)
@@ -670,6 +681,7 @@ async def delete_game(game_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
 
     invalidate_thumbnails_for_game(game_id)
+    _invalidate_backdrop_cache()
     asset_folder = ASSETS_DIR / str(game_id)
     if asset_folder.exists():
         shutil.rmtree(asset_folder, ignore_errors=True)

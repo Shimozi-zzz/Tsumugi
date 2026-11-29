@@ -184,14 +184,12 @@ class MetadataAggregator:
     async def search_source(
         self, source: str, keyword: str, limit: int = 8
     ) -> list[ScrapedGameItem]:
-        scraper = self.get_scraper(source)
+        canon = canonicalize_source_name(source)
+        scraper = self.get_scraper(canon)
         if not scraper or not scraper.is_configured():
             return []
         try:
-            items = await asyncio.wait_for(
-                scraper.search(keyword, limit=limit),
-                timeout=self.manager.per_source_timeout,
-            )
+            items = await self.manager._search_single(canon, keyword, limit=limit)
             return [it.to_legacy_item() for it in items]
         except Exception as exc:
             logger.warning("search_source(%s) failed for %r: %s", source, keyword, exc)
@@ -263,6 +261,9 @@ class MetadataAggregator:
                 primary = resolved[anchor_src]
                 break
 
+        def _is_rich_item(it: ScrapedGameItem) -> bool:
+            return bool((it.synopsis or "").strip() and (it.cover_url or "").strip() and (it.developer or "").strip())
+
         if primary is None:
             best_anchor_src = ""
             best_anchor_cand: ScrapedGameItem | None = None
@@ -279,13 +280,17 @@ class MetadataAggregator:
                     best_anchor_cand = match
 
             if best_anchor_cand and best_anchor_src:
-                if best_anchor_cand.external_id and best_anchor_src in (
-                    "steam",
-                    "bangumi",
-                    "ymgal",
-                    "kungal",
-                    "dlsite",
-                    "igdb",
+                if (
+                    not _is_rich_item(best_anchor_cand)
+                    and best_anchor_cand.external_id
+                    and best_anchor_src
+                    in (
+                        "steam",
+                        "bangumi",
+                        "ymgal",
+                        "kungal",
+                        "dlsite",
+                    )
                 ):
                     full = await self.get_detail(best_anchor_src, best_anchor_cand.external_id)
                     primary = full or best_anchor_cand
@@ -296,6 +301,12 @@ class MetadataAggregator:
                 for k, v in normalize_external_ids(primary.extra_ids).items():
                     if k not in ids and v:
                         ids[k] = v
+
+        sgdb_scraper = self.scrapers.get("steamgriddb")
+        sgdb_enabled = (
+            isinstance(sgdb_scraper, SteamGridDBScraper)
+            and self.manager.is_source_available("steamgriddb")
+        )
 
         if primary is not None:
             async def _resolve_secondary(src: str) -> tuple[str, ScrapedGameItem | None]:
@@ -321,13 +332,17 @@ class MetadataAggregator:
                 if not best_cand:
                     return src, None
 
-                if best_cand.external_id and src in (
-                    "steam",
-                    "bangumi",
-                    "ymgal",
-                    "kungal",
-                    "dlsite",
-                    "igdb",
+                if (
+                    not _is_rich_item(best_cand)
+                    and best_cand.external_id
+                    and src
+                    in (
+                        "steam",
+                        "bangumi",
+                        "ymgal",
+                        "kungal",
+                        "dlsite",
+                    )
                 ):
                     full = await self.get_detail(src, best_cand.external_id)
                     final_item = full or best_cand
@@ -338,11 +353,56 @@ class MetadataAggregator:
                     return src, None
                 return src, final_item
 
+            async def _resolve_sgdb() -> ScrapedGameItem | None:
+                if not sgdb_enabled:
+                    return None
+                assert isinstance(sgdb_scraper, SteamGridDBScraper)
+                sgdb_id = ids.get("steamgriddb", "")
+                if not sgdb_id and ids.get("steam"):
+                    sgdb_id = await sgdb_scraper.find_id_by_steam_appid(ids["steam"])
+                if not sgdb_id:
+                    search_terms: list[str] = []
+                    for src in ("steam", "vndb", "bangumi", "ymgal", "igdb"):
+                        it = resolved.get(src)
+                        if it:
+                            if it.sub_title:
+                                search_terms.append(it.sub_title)
+                            if it.title:
+                                search_terms.append(it.title)
+                    search_terms.append(keyword)
+                    dedup_terms = list(dict.fromkeys(t for t in search_terms if t))[:2]
+                    if dedup_terms:
+                        sgdb_batches = await asyncio.gather(
+                            *[self.search_source("steamgriddb", term, limit=5) for term in dedup_terms],
+                            return_exceptions=True,
+                        )
+                        for batch in sgdb_batches:
+                            if not isinstance(batch, list):
+                                continue
+                            best_sgdb = _pick_best_secondary_candidate(primary, batch, max_scan=5)
+                            if best_sgdb:
+                                sgdb_id = best_sgdb.external_id
+                                break
+                if sgdb_id:
+                    return await self.get_detail("steamgriddb", sgdb_id)
+                return None
+
             remaining_sources = [s for s in core_sources if s not in resolved]
-            sec_results = await asyncio.gather(
-                *[_resolve_secondary(s) for s in remaining_sources],
-                return_exceptions=True,
-            )
+            sec_coros = [_resolve_secondary(s) for s in remaining_sources]
+            initial_steam_id = ids.get("steam", "")
+
+            if sgdb_enabled:
+                all_outcomes = await asyncio.gather(
+                    *sec_coros,
+                    _resolve_sgdb(),
+                    return_exceptions=True,
+                )
+                sec_results = all_outcomes[:-1]
+                sgdb_outcome = all_outcomes[-1]
+            else:
+                sec_results = await asyncio.gather(*sec_coros, return_exceptions=True)
+                sgdb_outcome = None
+
             for res in sec_results:
                 if isinstance(res, Exception):
                     logger.warning("Aggregate secondary error: %s", res)
@@ -354,36 +414,20 @@ class MetadataAggregator:
                         if k not in ids and v:
                             ids[k] = v
 
-        # 补强 SteamGridDB 视觉资产（优先 Steam AppID 匹配）
-        sgdb_scraper = self.scrapers.get("steamgriddb")
-        if (
-            isinstance(sgdb_scraper, SteamGridDBScraper)
-            and self.manager.is_source_available("steamgriddb")
-            and primary is not None
-        ):
-            sgdb_id = ids.get("steamgriddb", "")
-            if not sgdb_id and ids.get("steam"):
-                sgdb_id = await sgdb_scraper.find_id_by_steam_appid(ids["steam"])
-            if not sgdb_id:
-                search_terms: list[str] = []
-                for src in ("steam", "vndb", "bangumi", "ymgal", "igdb"):
-                    it = resolved.get(src)
-                    if it:
-                        if it.sub_title:
-                            search_terms.append(it.sub_title)
-                        if it.title:
-                            search_terms.append(it.title)
-                search_terms.append(keyword)
-                for term in list(dict.fromkeys(search_terms))[:3]:
-                    sgdb_candidates = await self.search_source("steamgriddb", term, limit=5)
-                    best_sgdb = _pick_best_secondary_candidate(primary, sgdb_candidates, max_scan=5)
-                    if best_sgdb:
-                        sgdb_id = best_sgdb.external_id
-                        break
-            if sgdb_id:
-                sgdb_detail = await self.get_detail("steamgriddb", sgdb_id)
-                if sgdb_detail:
-                    resolved["steamgriddb"] = sgdb_detail
+            if isinstance(sgdb_outcome, ScrapedGameItem):
+                resolved["steamgriddb"] = sgdb_outcome
+            elif (
+                sgdb_enabled
+                and "steamgriddb" not in resolved
+                and (ids.get("steamgriddb") or (ids.get("steam") and ids.get("steam") != initial_steam_id))
+            ):
+                # 副源新发现了 steam_appid 或 sgdb_id，快速按 ID 补拉一次
+                assert isinstance(sgdb_scraper, SteamGridDBScraper)
+                new_sgdb_id = ids.get("steamgriddb") or await sgdb_scraper.find_id_by_steam_appid(ids["steam"])
+                if new_sgdb_id:
+                    sgdb_detail = await self.get_detail("steamgriddb", new_sgdb_id)
+                    if sgdb_detail:
+                        resolved["steamgriddb"] = sgdb_detail
 
         if not resolved:
             fallback = ScrapedGameItem(source="AGGREGATED", title=keyword)

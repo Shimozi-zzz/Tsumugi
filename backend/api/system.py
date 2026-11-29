@@ -28,6 +28,7 @@ from backend.core.config import (
     THUMBS_DIR,
     WALLPAPERS_DIR,
 )
+from backend.core.scraper_cache import clear_scraper_caches
 from backend.core.scraper_settings import (
     load_scraper_settings,
     mask_scraper_settings_for_client,
@@ -149,6 +150,7 @@ async def update_scraper_settings_endpoint(
         db.add(AppStateSetting(key="bangumi_token", value=str(saved.get("bangumi_token") or "")))
 
     await db.commit()
+    clear_scraper_caches()
 
     manager = ScraperManager(
         proxy_url=str(db_cfg.get("proxy_url") or ""),

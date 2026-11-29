@@ -39,6 +39,8 @@ HIDDEN_IMPORTS = [
     "multipart",
     "python_multipart",
     "backend.api.import_external",
+    "backend.core.http_client",
+    "backend.core.scraper_cache",
     "backend.services.importers",
     "backend.services.importers.base",
     "backend.services.importers.executor",
@@ -53,6 +55,7 @@ HIDDEN_IMPORTS = [
     "PIL.ImageOps",
     "PIL.WebPImagePlugin",
     "cramjam",
+    "h2",
 ]
 
 

@@ -23,6 +23,10 @@ logger = logging.getLogger("tsumugi.scrapers.kungal")
 
 DEFAULT_KUNGAL_BASE_URL = "https://www.kungal.com"
 
+# 进程级接口路径命中记忆（按 base_url 缓存最近可用的检索/详情路径索引，避免每次从头试错）
+_WORKING_SEARCH_IDX: dict[str, int] = {}
+_WORKING_DETAIL_IDX: dict[str, int] = {}
+
 _KUNGAL_URL_RE = re.compile(
     r"https?://(?:www\.)?kungal\.(?:com|org)/(?:zh-cn/|en-us/|ja-jp/)?galgame/(\d+)",
     re.IGNORECASE,
@@ -455,8 +459,12 @@ class KungalScraper(BaseScraper):
             ),
         ]
 
+        preferred = _WORKING_SEARCH_IDX.get(self.base_url, 0)
+        ordered_indices = [preferred] + [i for i in range(len(candidate_requests)) if i != preferred]
+
         async with self._build_client(headers=self._headers()) as client:
-            for url, params in candidate_requests:
+            for idx in ordered_indices:
+                url, params = candidate_requests[idx]
                 try:
                     resp = await client.get(url, params=params)
                     if resp.status_code != 200:
@@ -467,6 +475,7 @@ class KungalScraper(BaseScraper):
                     payload = resp.json()
                     raw_items = self._extract_list_from_payload(payload)
                     if raw_items:
+                        _WORKING_SEARCH_IDX[self.base_url] = idx
                         results: list[ScraperSearchResult] = []
                         for item in raw_items[:capped]:
                             parsed = self._parse_entry(item, as_detail=False)
@@ -491,8 +500,12 @@ class KungalScraper(BaseScraper):
             f"{self.base_url}/api/galgame/{gid}",
             f"{self.base_url}/api/galgame/detail/{gid}",
         )
+        preferred_det = _WORKING_DETAIL_IDX.get(self.base_url, 0)
+        ordered_det_indices = [preferred_det] + [i for i in range(len(api_paths)) if i != preferred_det]
+
         async with self._build_client(headers=self._headers()) as client:
-            for url in api_paths:
+            for idx in ordered_det_indices:
+                url = api_paths[idx]
                 try:
                     resp = await client.get(url)
                     if resp.status_code != 200:
@@ -502,6 +515,7 @@ class KungalScraper(BaseScraper):
                         continue
                     entry = self._extract_object_from_payload(resp.json())
                     if entry:
+                        _WORKING_DETAIL_IDX[self.base_url] = idx
                         if not entry.get("gid") and not entry.get("id"):
                             entry = {**entry, "gid": gid}
                         return self._parse_entry(entry, as_detail=True)

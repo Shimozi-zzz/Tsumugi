@@ -1,17 +1,19 @@
 import asyncio
+import json
 import logging
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.api.settings import DEFAULT_SETTINGS, resolve_bangumi_token
 from backend.core.config import DATA_DIR
+from backend.core.http_client import build_pooled_async_client, get_cached_proxy_url
+from backend.core.scraper_cache import proxy_image_cache
 from backend.core.scraper_settings import (
     ALL_CREDENTIAL_FIELDS,
     SECRET_CREDENTIAL_FIELDS,
@@ -34,6 +36,7 @@ from backend.scrapers.aggregator import MetadataAggregator
 from backend.scrapers.asset_search import (
     download_pv_to_local,
     search_asset_candidates,
+    search_asset_candidates_stream,
 )
 from backend.scrapers.bangumi import BANGUMI_USER_AGENT, BGM_BASE_URL
 from backend.scrapers.base import (
@@ -54,6 +57,7 @@ from backend.scrapers.steam import fetch_steam_trailers
 from backend.services.asset_downloader import (
     _build_asset_headers,
     download_game_assets,
+    download_game_screenshots,
     download_single_image_asset,
 )
 from backend.services.media_service import (
@@ -63,11 +67,19 @@ from backend.services.media_service import (
     generate_pinyin_initials,
     is_remote_http_url,
     save_game_asset_bytes,
+    validate_proxy_target_url,
 )
 from backend.services.task_manager import task_manager
 
 logger = logging.getLogger("tsumugi.api.scraper")
 router = APIRouter(prefix="/api/scraper", tags=["Scraper"])
+MAX_PROXY_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+def _invalidate_backdrop_cache() -> None:
+    from backend.api.media import invalidate_backdrop_cache
+
+    invalidate_backdrop_cache()
 
 
 def _extract_bangumi_id(
@@ -226,6 +238,35 @@ async def _background_auto_fetch_bgm(
             task_manager.mark_error(game_id, "bgm", zh_msg)
 
 
+async def _background_download_screenshots(
+    game_id: int,
+    screenshots: list[str],
+    proxy_url: str,
+    max_screenshots: int = 8,
+) -> None:
+    """后台异步下载作品预览截图/CG至 data/assets/{game_id}/screenshots/，不阻塞入库响应。"""
+    if not screenshots:
+        return
+    try:
+        rel_dir = await download_game_screenshots(
+            game_id=game_id,
+            screenshots=screenshots,
+            proxy_url=proxy_url,
+            max_screenshots=max_screenshots,
+        )
+        if not rel_dir:
+            return
+        async with AsyncSessionLocal() as db:
+            stmt = select(Game).where(Game.id == game_id).options(selectinload(Game.media))
+            game = (await db.execute(stmt)).scalar_one_or_none()
+            if game and game.media and not (game.media.screenshot_dir or "").strip():
+                game.media.screenshot_dir = rel_dir
+                await db.commit()
+                _invalidate_backdrop_cache()
+    except Exception as exc:
+        logger.warning("Background screenshot download failed for game_id=%s: %s", game_id, exc)
+
+
 async def _load_scraper_context(
     db: AsyncSession,
 ) -> tuple[ScraperManager, MetadataAggregator, dict[str, Any], dict[str, Any]]:
@@ -263,14 +304,9 @@ async def _load_aggregator(db: AsyncSession) -> tuple[MetadataAggregator, dict[s
     return aggregator, cfg
 
 
-async def _annotate_library_status(
+async def _build_library_lookup_index(
     db: AsyncSession,
-    items: list[ScraperSearchResult],
-) -> None:
-    """对照本地游戏库（外站 ID + 归一化标题），标注候选条目的已入库状态防止重复导入"""
-    if not items:
-        return
-
+) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
     rows = (
         await db.execute(
             select(Game.id, Game.title, Game.sub_title, Game.bangumi_id, Game.external_ids)
@@ -291,7 +327,14 @@ async def _annotate_library_status(
             nt = normalize_search_text(t)
             if nt and len(nt) >= 2 and nt not in by_title:
                 by_title[nt] = gid
+    return by_ext, by_title
 
+
+def _annotate_items_with_index(
+    items: list[ScraperSearchResult],
+    by_ext: dict[tuple[str, str], int],
+    by_title: dict[str, int],
+) -> None:
     for item in items:
         matched_gid: int | None = None
         cand_ext = normalize_external_ids(item.external_ids)
@@ -314,6 +357,29 @@ async def _annotate_library_status(
         if matched_gid is not None:
             item.already_in_library = True
             item.existing_game_id = matched_gid
+
+
+async def _annotate_library_status(
+    db: AsyncSession,
+    items: list[ScraperSearchResult],
+) -> None:
+    """对照本地游戏库（外站 ID + 归一化标题），标注候选条目的已入库状态防止重复导入"""
+    if not items:
+        return
+    by_ext, by_title = await _build_library_lookup_index(db)
+    _annotate_items_with_index(items, by_ext, by_title)
+
+
+def _format_sse(event_name: str, data: Any) -> str:
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {payload}\n\n"
+
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
 
 def _parse_sources_query(
@@ -443,6 +509,77 @@ async def search_metadata(
     }
 
 
+@router.get("/search/stream")
+async def search_metadata_stream(
+    request: Request,
+    q: str = Query(..., min_length=1, description="游戏搜索关键词、作品链接或编号"),
+    category: Literal["all", "galgame", "general"] | None = Query(
+        None,
+        description="可选兼容参数（省略时默认综合推荐并发全部已启用数据源）",
+    ),
+    sources: list[str] | None = Query(
+        None,
+        description="指定单源或多源数组（省略时并发全部已启用数据源）",
+    ),
+    source: str | None = Query(
+        None,
+        description="向后兼容单源参数",
+    ),
+    limit: int = Query(15, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+):
+    """SSE 流式渐进多源检索：哪个源先返回就先推送结果"""
+    manager, _, _, _ = await _load_scraper_context(db)
+    resolved_sources = _parse_sources_query(sources, source)
+
+    if resolved_sources:
+        for sid in resolved_sources:
+            if not manager.get_scraper(sid):
+                raise HTTPException(status_code=400, detail=f"不支持的刮削源: {sid}")
+
+    by_ext, by_title = await _build_library_lookup_index(db)
+    sgdb_cfg = manager.is_source_available("steamgriddb")
+    igdb_cfg = manager.is_source_available("igdb")
+    tgal_cfg = manager.is_source_available("touchgal")
+    avail_sources = manager.list_source_descriptors()
+    primary_source_label = (
+        resolved_sources[0] if resolved_sources and len(resolved_sources) == 1 else "aggregated"
+    )
+
+    async def _event_gen():
+        stream = manager.search_stream(
+            q,
+            category=category or "all",
+            sources=resolved_sources,
+            limit=limit,
+        )
+        try:
+            async for ev in stream:
+                if await request.is_disconnected():
+                    break
+                ev_name = ev["event"]
+                data = dict(ev["data"])
+                if ev_name == "meta":
+                    data.update(
+                        {
+                            "source": primary_source_label,
+                            "sgdb_configured": sgdb_cfg,
+                            "igdb_configured": igdb_cfg,
+                            "touchgal_configured": tgal_cfg,
+                            "available_sources": avail_sources,
+                        }
+                    )
+                elif ev_name == "chunk":
+                    raw_items: list[ScraperSearchResult] = data.get("items") or []
+                    _annotate_items_with_index(raw_items, by_ext, by_title)
+                    data["items"] = [it.to_api_dict() for it in raw_items]
+                yield _format_sse(ev_name, data)
+        finally:
+            await stream.aclose()
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
 @router.get("/detail/{source}/{external_id}")
 async def get_source_detail(
     source: str,
@@ -479,6 +616,38 @@ async def enrich_metadata_cross_source(
         target_sources=payload.target_sources,
         mode=payload.mode,
     )
+
+
+@router.post("/enrich/stream")
+async def enrich_metadata_cross_source_stream(
+    request: Request,
+    payload: ScraperEnrichRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """SSE 流式跨源字段与封面补全：每完成一个源立即推送简介与视觉候选"""
+    manager, _, _, _ = await _load_scraper_context(db)
+
+    async def _event_gen():
+        stream = manager.enrich_stream(
+            title=payload.title,
+            original_title=payload.original_title,
+            aliases=payload.aliases,
+            release_date=payload.release_date,
+            source=payload.source,
+            source_id=payload.source_id,
+            external_ids=payload.external_ids,
+            target_sources=payload.target_sources,
+            mode=payload.mode,
+        )
+        try:
+            async for ev in stream:
+                if await request.is_disconnected():
+                    break
+                yield _format_sse(ev["event"], ev["data"])
+        finally:
+            await stream.aclose()
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.post("/aggregate")
@@ -620,7 +789,7 @@ async def import_scraped_game(
     db.add(game)
     await db.flush()
 
-    # 并发下载视觉图片资产并自动转为 WebP 及生成 420px 封面缩略图（PV/OP 按三模式策略单独处理）
+    # 并发下载核心视觉图片资产（Cover/Logo/Hero）并转为 WebP；截图放后台异步落盘，避免阻塞入库
     downloaded = await download_game_assets(
         game_id=game.id,
         cover_url=payload.cover_url,
@@ -629,7 +798,7 @@ async def import_scraped_game(
         pv_url="",
         screenshots=payload.screenshots,
         proxy_url=proxy_url,
-        download_screenshots=payload.download_screenshots and not payload.screenshot_dir.strip(),
+        download_screenshots=False,
     )
 
     if downloaded.get("cover_path"):
@@ -640,11 +809,19 @@ async def import_scraped_game(
         game.media.logo_path = downloaded["logo_path"]
     if downloaded.get("hero_bg_path"):
         game.media.hero_bg_path = downloaded["hero_bg_path"]
-    if not game.media.screenshot_dir and downloaded.get("downloaded_screenshot_dir"):
-        game.media.screenshot_dir = downloaded["downloaded_screenshot_dir"]
 
     await _set_last_active(db, game.id)
     await db.commit()
+    _invalidate_backdrop_cache()
+
+    if payload.download_screenshots and not payload.screenshot_dir.strip() and payload.screenshots:
+        asyncio.create_task(
+            _background_download_screenshots(
+                game_id=game.id,
+                screenshots=list(payload.screenshots),
+                proxy_url=proxy_url,
+            )
+        )
 
     # 仅在 pv_mode == "download" 且存在远程链接时派发后台下载队列（link_only / none 绝不派发）
     if resolved_pv_mode == "download" and pv_download_url:
@@ -766,7 +943,7 @@ async def refresh_game_metadata(
         screenshots=item.screenshots,
         proxy_url=proxy_url,
         skip_types=skip_assets,
-        download_screenshots=not bool(game.media.screenshot_dir),
+        download_screenshots=False,
     )
 
     if "cover" not in skip_assets and downloaded.get("cover_path"):
@@ -788,10 +965,19 @@ async def refresh_game_metadata(
         else:
             game.media.pv_url_or_path = new_pv_url
             game.media.pv_mode = "download"
-    if not game.media.screenshot_dir and downloaded.get("downloaded_screenshot_dir"):
-        game.media.screenshot_dir = downloaded["downloaded_screenshot_dir"]
 
     await db.commit()
+    _invalidate_backdrop_cache()
+
+    if "screenshots" not in skip_assets and not game.media.screenshot_dir and item.screenshots:
+        asyncio.create_task(
+            _background_download_screenshots(
+                game_id=game.id,
+                screenshots=list(item.screenshots),
+                proxy_url=proxy_url,
+            )
+        )
+
     refreshed = (await db.execute(stmt)).scalar_one()
     return refreshed
 
@@ -903,8 +1089,7 @@ async def proxy_music_preview(
     db: AsyncSession = Depends(get_db),
 ):
     """轻量音频预览代理（兼容 Bilibili/YouTube 防盗链与跨域试听）"""
-    _, cfg = await _load_aggregator(db)
-    proxy_url = str(cfg.get("proxy_url") or "")
+    proxy_url = await get_cached_proxy_url(db)
     try:
         stream_url, upstream_headers = await resolve_preview_stream(url, proxy_url=proxy_url)
     except Exception as exc:
@@ -916,9 +1101,9 @@ async def proxy_music_preview(
         if key in upstream_headers:
             req_headers[key] = upstream_headers[key]
 
-    client = httpx.AsyncClient(
+    client = build_pooled_async_client(
+        proxy_url=proxy_url,
         timeout=httpx.Timeout(15.0, read=60.0),
-        proxy=proxy_url or None,
         follow_redirects=True,
     )
     try:
@@ -988,50 +1173,161 @@ async def search_single_asset_candidates(
     )
 
 
+@router.get("/assets/search/stream")
+async def search_single_asset_candidates_stream(
+    request: Request,
+    asset_type: Literal["cover", "logo", "hero", "background", "spine", "pv"] = Query(
+        ..., description="目标资产槽位: cover / logo / hero / background / spine / pv"
+    ),
+    q: str = Query("", description="检索关键词"),
+    source: str = Query(
+        "all",
+        description="数据源: auto / all / steamgriddb / ymgal / kungal / touchgal / vndb / bangumi / dlsite / steam / igdb / bilibili / youtube / video",
+    ),
+    steam_appid: str = Query("", description="可选：已知 Steam AppID，用于优先拉取官方 PV"),
+    alt_title: str = Query("", description="可选：游戏原名或中文名，辅助精确匹配与相关性过滤"),
+    db: AsyncSession = Depends(get_db),
+):
+    """SSE 流式按资产类型与数据源并发检索多候选视觉资产或宣传片 PV"""
+    _, _, cfg, scraper_cfg = await _load_scraper_context(db)
+    proxy_url = str(cfg.get("proxy_url") or "")
+    api_keys = cfg.get("api_keys") if isinstance(cfg.get("api_keys"), dict) else {}
+    allow_nsfw = bool(cfg.get("allow_nsfw_scrape", True))
+    enabled_sources = (
+        scraper_cfg.get("enabled_sources")
+        if isinstance(scraper_cfg.get("enabled_sources"), dict)
+        else None
+    )
+
+    async def _event_gen():
+        stream = search_asset_candidates_stream(
+            asset_type=asset_type,
+            query=q,
+            source=source,
+            proxy_url=proxy_url,
+            api_keys=api_keys,
+            allow_nsfw=allow_nsfw,
+            steam_appid=steam_appid,
+            alt_title=alt_title,
+            enabled_sources=enabled_sources,
+        )
+        try:
+            async for ev in stream:
+                if await request.is_disconnected():
+                    break
+                yield _format_sse(ev["event"], ev["data"])
+        finally:
+            await stream.aclose()
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
 @router.get("/assets/proxy")
 async def proxy_asset_thumbnail(
     url: str = Query(..., min_length=8, description="远程候选图片地址（http/https）"),
     db: AsyncSession = Depends(get_db),
 ):
-    """轻量级图片预览中转代理（走全局代理并附带防盗链 Referer，仅放行 image/* 响应）"""
-    cleaned = url.strip()
-    parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in ("http", "https") or not host:
-        raise HTTPException(status_code=400, detail="仅支持 http/https 图片链接")
-    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        raise HTTPException(status_code=400, detail="不允许代理本地回环地址")
+    """轻量级图片预览中转代理（走全局代理、校验 SSRF 与体积上限，命中内存 LRU 直接返回）"""
+    try:
+        cleaned = validate_proxy_target_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    _, cfg = await _load_aggregator(db)
-    proxy_url = str(cfg.get("proxy_url") or "")
+    proxy_url = await get_cached_proxy_url(db)
+    cache_key = f"{proxy_url}|{cleaned}"
+    cached = proxy_image_cache.get(cache_key)
+    if cached is not None:
+        return Response(
+            content=cached[0],
+            media_type=cached[1],
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "X-Proxy-Cache": "HIT",
+            },
+        )
 
-    client = httpx.AsyncClient(
+    client = build_pooled_async_client(
+        proxy_url=proxy_url,
         timeout=httpx.Timeout(12.0, read=25.0),
-        proxy=proxy_url or None,
         follow_redirects=True,
     )
+    upstream_resp: httpx.Response | None = None
     try:
         req = client.build_request("GET", cleaned, headers=_build_asset_headers(cleaned))
         upstream_resp = await client.send(req, stream=True)
+
+        final_url = str(getattr(upstream_resp, "url", None) or cleaned)
+        try:
+            validate_proxy_target_url(final_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
         if upstream_resp.status_code >= 400:
-            await upstream_resp.aclose()
-            await client.aclose()
             raise HTTPException(status_code=502, detail=f"上游图片暂不可访问 ({upstream_resp.status_code})")
 
         content_type = (upstream_resp.headers.get("content-type") or "").split(";")[0].strip().lower()
         if not content_type.startswith("image/"):
-            await upstream_resp.aclose()
-            await client.aclose()
             raise HTTPException(status_code=400, detail=f"上游响应并非图片类型 ({content_type or 'unknown'})")
+
+        cl_raw = (upstream_resp.headers.get("content-length") or "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > MAX_PROXY_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="远程图片体积超过上限")
+
+        pre_read_limit = min(proxy_image_cache.max_entry_bytes, MAX_PROXY_IMAGE_BYTES)
+        buf = bytearray()
+        total_read = 0
+        overflow_cache = False
+        ait = upstream_resp.aiter_bytes(chunk_size=32768)
+
+        while True:
+            try:
+                chunk = await anext(ait)
+            except StopAsyncIteration:
+                break
+            total_read += len(chunk)
+            if total_read > MAX_PROXY_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="远程图片体积超过上限")
+            buf.extend(chunk)
+            if total_read > pre_read_limit:
+                overflow_cache = True
+                break
     except HTTPException:
+        if upstream_resp is not None:
+            await upstream_resp.aclose()
+        await client.aclose()
         raise
     except Exception as exc:
+        if upstream_resp is not None:
+            await upstream_resp.aclose()
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"图片代理请求失败: {exc}")
 
+    if not overflow_cache:
+        await upstream_resp.aclose()
+        await client.aclose()
+        data = bytes(buf)
+        proxy_image_cache.set(cache_key, data, content_type)
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "X-Proxy-Cache": "MISS",
+            },
+        )
+
+    assert upstream_resp is not None
+    head_bytes = bytes(buf)
+    initial_total = total_read
+
     async def _iter_chunks():
+        nonlocal_total = initial_total
         try:
-            async for chunk in upstream_resp.aiter_bytes(chunk_size=32768):
+            yield head_bytes
+            async for chunk in ait:
+                nonlocal_total += len(chunk)
+                if nonlocal_total > MAX_PROXY_IMAGE_BYTES:
+                    break
                 yield chunk
         finally:
             await upstream_resp.aclose()
@@ -1040,7 +1336,10 @@ async def proxy_asset_thumbnail(
     return StreamingResponse(
         _iter_chunks(),
         media_type=content_type,
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Proxy-Cache": "BYPASS",
+        },
     )
 
 
@@ -1181,6 +1480,7 @@ async def apply_single_asset_for_game(
             game.media.custom_spine_path = saved["path"]
 
     await db.commit()
+    _invalidate_backdrop_cache()
     refreshed = (await db.execute(stmt)).scalar_one()
     return GameOut.model_validate(refreshed)
 

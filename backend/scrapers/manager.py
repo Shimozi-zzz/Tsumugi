@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from difflib import SequenceMatcher
 import hashlib
 import logging
 import re
 from typing import Any
+
+from backend.core.scraper_cache import detail_cache, search_cache
 
 from backend.core.scraper_settings import (
     ALL_MANAGED_SCRAPER_IDS,
@@ -386,11 +389,84 @@ class ScraperManager:
             **default_scraper_settings()["enabled_sources"],
             **(self.settings.get("enabled_sources") or {}),
         }
+        self._use_cache: bool = scrapers_override is None
 
         if scrapers_override is not None:
             self.scrapers: dict[str, BaseScraper] = dict(scrapers_override)
         else:
             self.scrapers = self._build_default_registry()
+
+    def _cred_fingerprint(self, source_id: str) -> str:
+        scraper = self.scrapers.get(source_id)
+        if not scraper:
+            return ""
+        parts = [getattr(scraper, "api_key", ""), getattr(scraper, "client_id", ""), getattr(scraper, "base_url", "")]
+        raw = "|".join(str(p or "") for p in parts)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8] if raw.strip("|") else ""
+
+    async def _search_single(
+        self,
+        src_id: str,
+        query: str,
+        *,
+        limit: int,
+    ) -> list[ScraperSearchResult]:
+        scraper = self.scrapers[src_id]
+        if not self._use_cache:
+            return await asyncio.wait_for(
+                scraper.search(query, limit=limit),
+                timeout=self.per_source_timeout,
+            )
+
+        cache_key = (
+            f"search:{src_id}:{query}:{limit}:{int(self.allow_nsfw)}:"
+            f"{self.proxy_url}:{self._cred_fingerprint(src_id)}"
+        )
+
+        async def _do_fetch() -> list[ScraperSearchResult]:
+            return await asyncio.wait_for(
+                scraper.search(query, limit=limit),
+                timeout=self.per_source_timeout,
+            )
+
+        return await search_cache.get_or_fetch(
+            cache_key,
+            _do_fetch,
+            clone_fn=lambda items: [it.model_copy(deep=True) for it in items],
+            should_cache=lambda items: bool(items),
+        )
+
+    async def _get_detail_single(
+        self,
+        canon: str,
+        source_id: str,
+    ) -> ScraperGameDetail | None:
+        scraper = self.get_scraper(canon)
+        if not scraper:
+            return None
+        if not self._use_cache:
+            return await asyncio.wait_for(
+                scraper.get_detail(source_id),
+                timeout=self.per_source_timeout,
+            )
+
+        cache_key = (
+            f"detail:{canon}:{source_id}:{int(self.allow_nsfw)}:"
+            f"{self.proxy_url}:{self._cred_fingerprint(canon)}"
+        )
+
+        async def _do_fetch() -> ScraperGameDetail | None:
+            return await asyncio.wait_for(
+                scraper.get_detail(source_id),
+                timeout=self.per_source_timeout,
+            )
+
+        return await detail_cache.get_or_fetch(
+            cache_key,
+            _do_fetch,
+            clone_fn=lambda det: det.model_copy(deep=True) if det is not None else None,
+            should_cache=lambda det: det is not None,
+        )
 
     def _build_default_registry(self) -> dict[str, BaseScraper]:
         s = self.settings
@@ -542,10 +618,7 @@ class ScraperManager:
         if not scraper or (not scraper.is_configured() and canon != "touchgal"):
             return None
         try:
-            detail = await asyncio.wait_for(
-                scraper.get_detail(source_id),
-                timeout=self.per_source_timeout,
-            )
+            detail = await self._get_detail_single(canon, source_id)
             return detail
         except asyncio.TimeoutError:
             logger.warning("Detail timeout on %s (%s)", source, source_id)
@@ -602,10 +675,7 @@ class ScraperManager:
             )
             if allow_direct:
                 try:
-                    detail = await asyncio.wait_for(
-                        direct_scraper.get_detail(direct_id),
-                        timeout=self.per_source_timeout,
-                    )
+                    detail = await self._get_detail_single(direct_src, direct_id)
                 except asyncio.TimeoutError:
                     detail = None
                     source_errors[direct_src] = f"超时 (>{self.per_source_timeout:.0f}s)"
@@ -653,11 +723,7 @@ class ScraperManager:
         per_source_limit = max(5, min(limit, 12)) if len(target_sources) > 1 else max(1, min(limit, 25))
 
         async def _run_source(src_id: str) -> tuple[str, list[ScraperSearchResult]]:
-            scraper = self.scrapers[src_id]
-            items = await asyncio.wait_for(
-                scraper.search(q, limit=per_source_limit),
-                timeout=self.per_source_timeout,
-            )
+            items = await self._search_single(src_id, q, limit=per_source_limit)
             return src_id, items
 
         raw_outcomes = await asyncio.gather(
@@ -692,6 +758,441 @@ class ScraperManager:
             "source_errors": source_errors,
         }
 
+    async def search_stream(
+        self,
+        query: str,
+        *,
+        category: str | None = None,
+        sources: list[str] | None = None,
+        limit: int = 15,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """
+        流式渐进多源检索异步生成器：
+        先推送 meta 事件，随后每个源完成即刻推送 chunk 事件，全部结束后推送 done 事件。
+        """
+        cat = (category or "all").strip().lower()
+        if cat not in CATEGORY_PRESETS:
+            cat = "all"
+
+        q = (query or "").strip()
+        if not q:
+            yield {
+                "event": "meta",
+                "data": {
+                    "query": "",
+                    "category": cat,
+                    "sources": [],
+                    "direct_match": None,
+                    "total_count": 0,
+                },
+            }
+            yield {
+                "event": "done",
+                "data": {"source_errors": {}, "completed_count": 0, "total_count": 0},
+            }
+            return
+
+        source_errors: dict[str, str] = {}
+        direct_match_info: dict[str, str] | None = None
+
+        direct = self.detect_direct_id(q)
+        if direct:
+            direct_src, direct_id = direct
+            direct_scraper = self.scrapers.get(direct_src)
+            is_pure_numeric = bool(_PURE_DIGITS_RE.match(q))
+            explicit_sources = [canonicalize_source_name(s) for s in (sources or []) if s]
+
+            allow_direct = (
+                direct_scraper is not None
+                and (direct_scraper.is_configured() or direct_src == "touchgal")
+                and (not explicit_sources or direct_src in explicit_sources)
+            )
+            if allow_direct:
+                direct_match_info = {"source": direct_src, "source_id": direct_id}
+                yield {
+                    "event": "meta",
+                    "data": {
+                        "query": q,
+                        "category": cat,
+                        "sources": [direct_src],
+                        "direct_match": direct_match_info,
+                        "total_count": 1,
+                    },
+                }
+                try:
+                    detail = await self._get_detail_single(direct_src, direct_id)
+                except asyncio.TimeoutError:
+                    detail = None
+                    source_errors[direct_src] = f"超时 (>{self.per_source_timeout:.0f}s)"
+                except Exception as exc:
+                    detail = None
+                    source_errors[direct_src] = str(exc)
+
+                if detail is not None:
+                    detail.direct_hit = True
+                    detail.match_score = 100.0
+                    resolved_id = detail.source_id or direct_id
+                    yield {
+                        "event": "chunk",
+                        "data": {
+                            "source": direct_src,
+                            "direct_match": {"source": direct_src, "source_id": resolved_id},
+                            "items": [detail],
+                            "error": source_errors.get(direct_src, ""),
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    yield {
+                        "event": "done",
+                        "data": {
+                            "source_errors": source_errors,
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    return
+
+                if not is_pure_numeric:
+                    yield {
+                        "event": "chunk",
+                        "data": {
+                            "source": direct_src,
+                            "direct_match": direct_match_info,
+                            "items": [],
+                            "error": source_errors.get(direct_src, ""),
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    yield {
+                        "event": "done",
+                        "data": {
+                            "source_errors": source_errors,
+                            "completed_count": 1,
+                            "total_count": 1,
+                        },
+                    }
+                    return
+
+        target_sources = self.resolve_target_sources(category=cat, sources=sources)
+        yield {
+            "event": "meta",
+            "data": {
+                "query": q,
+                "category": cat,
+                "sources": target_sources,
+                "direct_match": direct_match_info,
+                "total_count": len(target_sources),
+            },
+        }
+        if not target_sources:
+            yield {
+                "event": "done",
+                "data": {"source_errors": source_errors, "completed_count": 0, "total_count": 0},
+            }
+            return
+
+        per_source_limit = max(5, min(limit, 12)) if len(target_sources) > 1 else max(1, min(limit, 25))
+
+        async def _run_source_safe(src_id: str) -> tuple[str, list[ScraperSearchResult], str]:
+            try:
+                batch = await self._search_single(src_id, q, limit=per_source_limit)
+                if src_id == "touchgal" and not batch and not self.scrapers["touchgal"].is_configured():
+                    return src_id, [], "未配置 TouchGal API Key，建议前往设置页填写后重试"
+                for it in batch:
+                    it.match_score = score_search_result(q, it, category=cat)
+                return src_id, batch, ""
+            except asyncio.TimeoutError:
+                logger.warning("Scraper %s timed out after %.1fs for %r", src_id, self.per_source_timeout, q)
+                return src_id, [], f"请求超时 (>{self.per_source_timeout:.0f}s)"
+            except Exception as exc:
+                logger.warning("Scraper %s failed for %r: %s", src_id, q, exc)
+                return src_id, [], str(exc)
+
+        tasks = [asyncio.create_task(_run_source_safe(sid)) for sid in target_sources]
+        completed_count = 0
+        try:
+            for fut in asyncio.as_completed(tasks):
+                sid, batch, err_msg = await fut
+                completed_count += 1
+                if err_msg:
+                    source_errors[sid] = err_msg
+                yield {
+                    "event": "chunk",
+                    "data": {
+                        "source": sid,
+                        "items": batch,
+                        "error": err_msg,
+                        "completed_count": completed_count,
+                        "total_count": len(target_sources),
+                    },
+                }
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+
+        yield {
+            "event": "done",
+            "data": {
+                "source_errors": source_errors,
+                "completed_count": completed_count,
+                "total_count": len(target_sources),
+            },
+        }
+
+    _ENRICH_ZH_PRIORITY: dict[str, int] = {
+        "ymgal": 0,
+        "kungal": 1,
+        "touchgal": 2,
+        "bangumi": 3,
+        "steam": 4,
+        "vndb": 5,
+        "dlsite": 6,
+        "igdb": 7,
+    }
+    _DEFAULT_ENRICH_META_SOURCES: tuple[str, ...] = (
+        "ymgal",
+        "kungal",
+        "touchgal",
+        "bangumi",
+        "vndb",
+        "steam",
+        "dlsite",
+        "igdb",
+    )
+
+    def _build_enrich_plan(
+        self,
+        *,
+        title: str,
+        original_title: str,
+        aliases: list[str] | None,
+        release_date: str,
+        source: str,
+        source_id: str,
+        external_ids: dict[str, str] | None,
+        target_sources: list[str] | None,
+        mode: str,
+    ) -> dict[str, Any]:
+        ref_titles = [
+            t.strip()
+            for t in (title, original_title, *(aliases or []))
+            if t and t.strip()
+        ]
+        norm_ext = normalize_external_ids(external_ids)
+        primary_src = canonicalize_source_name(source)
+        if primary_src and source_id and primary_src not in norm_ext:
+            norm_ext[primary_src] = source_id
+
+        sgdb_configured = self.is_source_available("steamgriddb")
+        if not ref_titles:
+            return {
+                "ref_titles": [],
+                "ref_year": "",
+                "norm_ext": norm_ext,
+                "meta_sources": [],
+                "include_sgdb": False,
+                "has_sgdb_task": False,
+                "sgdb_configured": sgdb_configured,
+                "warnings": [],
+                "search_term_primary": "",
+                "search_term_alt": "",
+            }
+
+        if target_sources:
+            meta_sources = [
+                canonicalize_source_name(s)
+                for s in target_sources
+                if canonicalize_source_name(s) != "steamgriddb"
+                and self.is_source_available(s)
+            ]
+            include_sgdb = any(canonicalize_source_name(s) == "steamgriddb" for s in target_sources)
+        else:
+            meta_sources = [s for s in self._DEFAULT_ENRICH_META_SOURCES if self.is_source_available(s)]
+            include_sgdb = mode in ("all", "covers")
+
+        warnings: list[str] = []
+        if include_sgdb and not sgdb_configured:
+            warnings.append("SteamGridDB 未配置")
+
+        sgdb = self.scrapers.get("steamgriddb")
+        has_sgdb_task = bool(include_sgdb and isinstance(sgdb, SteamGridDBScraper) and sgdb_configured)
+        search_term_primary = (original_title or title).strip()
+        search_term_alt = title.strip() if title.strip() != search_term_primary else ""
+
+        return {
+            "ref_titles": ref_titles,
+            "ref_year": extract_year(release_date),
+            "norm_ext": norm_ext,
+            "meta_sources": meta_sources,
+            "include_sgdb": include_sgdb,
+            "has_sgdb_task": has_sgdb_task,
+            "sgdb_configured": sgdb_configured,
+            "warnings": warnings,
+            "search_term_primary": search_term_primary,
+            "search_term_alt": search_term_alt,
+        }
+
+    async def _fetch_enrich_meta_source(
+        self,
+        sid: str,
+        *,
+        norm_ext: dict[str, str],
+        search_term_primary: str,
+        search_term_alt: str,
+        title: str,
+        original_title: str,
+        ref_titles: list[str],
+        ref_year: str,
+    ) -> ScraperGameDetail | None:
+        async def _inner() -> ScraperGameDetail | None:
+            known_id = norm_ext.get(sid)
+            if known_id:
+                det = await self._get_detail_single(sid, known_id)
+                if det:
+                    return det
+
+            query_terms = [search_term_primary] + ([search_term_alt] if search_term_alt else [])
+            if sid in ("ymgal", "kungal", "touchgal", "bangumi") and has_chinese(title):
+                query_terms = [title.strip()] + ([original_title.strip()] if original_title.strip() else [])
+
+            best_cand: ScraperSearchResult | None = None
+            for qt in dict.fromkeys(t for t in query_terms if t):
+                cands = await self._search_single(sid, qt, limit=5)
+                for c in cands:
+                    if not query_requests_derivative(qt) and is_derivative_title(c.title):
+                        continue
+                    if _is_same_work(ref_titles, ref_year, c):
+                        best_cand = c
+                        break
+                if best_cand:
+                    break
+
+            if not best_cand:
+                return None
+
+            if best_cand.source_id and (
+                not best_cand.description or sid in ("ymgal", "bangumi", "steam", "dlsite", "kungal")
+            ):
+                det = await self._get_detail_single(sid, best_cand.source_id)
+                if det and _is_same_work(ref_titles, ref_year, det):
+                    return det
+            return ScraperGameDetail(**best_cand.model_dump())
+
+        return await asyncio.wait_for(_inner(), timeout=self.per_source_timeout)
+
+    async def _fetch_enrich_sgdb_visuals(
+        self,
+        *,
+        query: str,
+        steam_appid: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        sgdb = self.scrapers.get("steamgriddb")
+        if not isinstance(sgdb, SteamGridDBScraper) or not self.is_source_available("steamgriddb"):
+            return {"covers": [], "backgrounds": [], "logos": []}
+        return await asyncio.wait_for(
+            sgdb.fetch_visual_candidates(query=query, steam_appid=steam_appid, limit=8),
+            timeout=self.per_source_timeout,
+        )
+
+    @staticmethod
+    def _collect_sgdb_visuals(
+        payload: dict[str, Any],
+        seen_cover_urls: set[str],
+        seen_bg_urls: set[str],
+        seen_logo_urls: set[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        out_covers: list[dict[str, Any]] = []
+        out_bgs: list[dict[str, Any]] = []
+        out_logos: list[dict[str, Any]] = []
+        for src_list, seen_set, dst_list in (
+            (payload.get("covers") or [], seen_cover_urls, out_covers),
+            (payload.get("backgrounds") or [], seen_bg_urls, out_bgs),
+            (payload.get("logos") or [], seen_logo_urls, out_logos),
+        ):
+            for item in src_list:
+                u = item.get("url") or ""
+                if u and u not in seen_set:
+                    seen_set.add(u)
+                    dst_list.append(item)
+        return out_covers, out_bgs, out_logos
+
+    @staticmethod
+    def _collect_meta_enrich_payload(
+        sid: str,
+        det: ScraperGameDetail,
+        *,
+        mode: str,
+        merged_ext: dict[str, str],
+        seen_cover_urls: set[str],
+        seen_bg_urls: set[str],
+        seen_logo_urls: set[str],
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
+        src_label = SOURCE_DISPLAY_NAMES.get(sid, sid.upper())
+        for k, v in normalize_external_ids(det.external_ids).items():
+            if v and k not in merged_ext:
+                merged_ext[k] = v
+        if det.source_id and sid not in merged_ext:
+            merged_ext[sid] = det.source_id
+
+        descs: list[dict[str, Any]] = []
+        covers: list[dict[str, Any]] = []
+        bgs: list[dict[str, Any]] = []
+        logos: list[dict[str, Any]] = []
+
+        if mode in ("all", "description") and (
+            det.description or det.tags or det.developers or det.release_date
+        ):
+            descs.append(
+                {
+                    "source": sid,
+                    "source_name": src_label,
+                    "source_id": det.source_id,
+                    "source_url": det.source_url,
+                    "title": det.title,
+                    "original_title": det.original_title,
+                    "description": det.description,
+                    "developers": det.developers,
+                    "publishers": det.publishers,
+                    "release_date": det.release_date,
+                    "tags": det.tags,
+                    "has_chinese": has_chinese(det.description),
+                    "external_ids": normalize_external_ids(det.external_ids),
+                }
+            )
+
+        if mode in ("all", "covers"):
+            for url_val, seen_set, kind_name, id_prefix, dst_list in (
+                (det.cover_url, seen_cover_urls, "cover", "cover", covers),
+                (det.background_url, seen_bg_urls, "background", "bg", bgs),
+                (det.logo_url, seen_logo_urls, "logo", "logo", logos),
+            ):
+                if url_val and url_val not in seen_set:
+                    seen_set.add(url_val)
+                    digest = hashlib.sha1(f"{sid}:{id_prefix}:{url_val}".encode()).hexdigest()[:12]
+                    dst_list.append(
+                        {
+                            "id": f"{sid}-{id_prefix}-{digest}",
+                            "source": sid,
+                            "source_name": src_label,
+                            "url": url_val,
+                            "thumb_url": url_val,
+                            "title": det.title,
+                            "width": None,
+                            "height": None,
+                            "kind": kind_name,
+                        }
+                    )
+
+        return descs, covers, bgs, logos
+
     async def enrich(
         self,
         *,
@@ -710,104 +1211,51 @@ class ScraperManager:
         - 例如用 VNDB/DLsite 定位主条目后，一键并发拉取 YMGal/Kungal/Bangumi 的中文简介，
           或从 SteamGridDB 按游戏名 / steam_appid 拉取 600×900 高清竖版封面与宽屏 Hero 背景。
         """
-        ref_titles = [
-            t.strip()
-            for t in (title, original_title, *(aliases or []))
-            if t and t.strip()
-        ]
-        if not ref_titles:
+        plan = self._build_enrich_plan(
+            title=title,
+            original_title=original_title,
+            aliases=aliases,
+            release_date=release_date,
+            source=source,
+            source_id=source_id,
+            external_ids=external_ids,
+            target_sources=target_sources,
+            mode=mode,
+        )
+        norm_ext = plan["norm_ext"]
+        if not plan["ref_titles"]:
             return {
                 "descriptions": [],
                 "covers": [],
                 "backgrounds": [],
                 "logos": [],
-                "merged_external_ids": normalize_external_ids(external_ids),
-                "sgdb_configured": self.is_source_available("steamgriddb"),
+                "merged_external_ids": norm_ext,
+                "sgdb_configured": plan["sgdb_configured"],
                 "warnings": [],
             }
 
-        ref_year = extract_year(release_date)
-        norm_ext = normalize_external_ids(external_ids)
-        primary_src = canonicalize_source_name(source)
-        if primary_src and source_id and primary_src not in norm_ext:
-            norm_ext[primary_src] = source_id
-
-        # 默认补全候选源：优先中文资料丰富的 YMGal / Kungal / TouchGal / Bangumi，其次 VNDB / Steam / DLsite / IGDB
-        default_meta_sources = ["ymgal", "kungal", "touchgal", "bangumi", "vndb", "steam", "dlsite", "igdb"]
-        if target_sources:
-            meta_sources = [
-                canonicalize_source_name(s)
-                for s in target_sources
-                if canonicalize_source_name(s) != "steamgriddb"
-                and self.is_source_available(s)
-            ]
-            include_sgdb = any(canonicalize_source_name(s) == "steamgriddb" for s in target_sources)
-        else:
-            meta_sources = [s for s in default_meta_sources if self.is_source_available(s)]
-            include_sgdb = mode in ("all", "covers")
-
-        search_term_primary = (original_title or title).strip()
-        search_term_alt = title.strip() if title.strip() != search_term_primary else ""
-
-        async def _fetch_meta_from_source(sid: str) -> ScraperGameDetail | None:
-            scraper = self.scrapers[sid]
-            known_id = norm_ext.get(sid)
-            if known_id:
-                det = await asyncio.wait_for(
-                    scraper.get_detail(known_id),
-                    timeout=self.per_source_timeout,
-                )
-                if det:
-                    return det
-
-            # 关键词检索并用同作品守卫筛选
-            query_terms = [search_term_primary] + ([search_term_alt] if search_term_alt else [])
-            if sid in ("ymgal", "kungal", "touchgal", "bangumi") and has_chinese(title):
-                query_terms = [title.strip()] + ([original_title.strip()] if original_title.strip() else [])
-
-            best_cand: ScraperSearchResult | None = None
-            for qt in dict.fromkeys(t for t in query_terms if t):
-                cands = await asyncio.wait_for(
-                    scraper.search(qt, limit=5),
-                    timeout=self.per_source_timeout,
-                )
-                for c in cands:
-                    if not query_requests_derivative(qt) and is_derivative_title(c.title):
-                        continue
-                    if _is_same_work(ref_titles, ref_year, c):
-                        best_cand = c
-                        break
-                if best_cand:
-                    break
-
-            if not best_cand:
-                return None
-
-            # 若候选缺少简介或完整详情，继续拉一次详情
-            if best_cand.source_id and (not best_cand.description or sid in ("ymgal", "bangumi", "steam", "dlsite", "kungal")):
-                det = await asyncio.wait_for(
-                    scraper.get_detail(best_cand.source_id),
-                    timeout=self.per_source_timeout,
-                )
-                if det and _is_same_work(ref_titles, ref_year, det):
-                    return det
-            return ScraperGameDetail(**best_cand.model_dump())
-
-        async def _fetch_sgdb_visuals() -> dict[str, list[dict[str, Any]]]:
-            sgdb = self.scrapers.get("steamgriddb")
-            if not isinstance(sgdb, SteamGridDBScraper) or not self.is_source_available("steamgriddb"):
-                return {"covers": [], "backgrounds": [], "logos": []}
-            return await asyncio.wait_for(
-                sgdb.fetch_visual_candidates(
-                    query=search_term_primary or title,
-                    steam_appid=norm_ext.get("steam", ""),
-                    limit=8,
-                ),
-                timeout=self.per_source_timeout,
+        meta_sources: list[str] = plan["meta_sources"]
+        meta_tasks = [
+            self._fetch_enrich_meta_source(
+                sid,
+                norm_ext=norm_ext,
+                search_term_primary=plan["search_term_primary"],
+                search_term_alt=plan["search_term_alt"],
+                title=title,
+                original_title=original_title,
+                ref_titles=plan["ref_titles"],
+                ref_year=plan["ref_year"],
             )
-
-        meta_tasks = [_fetch_meta_from_source(sid) for sid in meta_sources]
-        sgdb_task = _fetch_sgdb_visuals() if include_sgdb else None
+            for sid in meta_sources
+        ]
+        sgdb_task = (
+            self._fetch_enrich_sgdb_visuals(
+                query=plan["search_term_primary"] or title,
+                steam_appid=norm_ext.get("steam", ""),
+            )
+            if plan["include_sgdb"]
+            else None
+        )
 
         if sgdb_task is not None:
             all_results = await asyncio.gather(*meta_tasks, sgdb_task, return_exceptions=True)
@@ -825,131 +1273,40 @@ class ScraperManager:
         seen_bg_urls: set[str] = set()
         seen_logo_urls: set[str] = set()
         merged_ext = dict(norm_ext)
-        warnings: list[str] = []
 
         # 1. 优先置顶 SteamGridDB 高清 600×900 竖版封面与宽屏 Hero
         if isinstance(sgdb_outcome, dict):
-            for c in sgdb_outcome.get("covers") or []:
-                u = c.get("url") or ""
-                if u and u not in seen_cover_urls:
-                    seen_cover_urls.add(u)
-                    covers.append(c)
-            for b in sgdb_outcome.get("backgrounds") or []:
-                u = b.get("url") or ""
-                if u and u not in seen_bg_urls:
-                    seen_bg_urls.add(u)
-                    backgrounds.append(b)
-            for lg in sgdb_outcome.get("logos") or []:
-                u = lg.get("url") or ""
-                if u and u not in seen_logo_urls:
-                    seen_logo_urls.add(u)
-                    logos.append(lg)
+            sc, sb, sl = self._collect_sgdb_visuals(
+                sgdb_outcome, seen_cover_urls, seen_bg_urls, seen_logo_urls
+            )
+            covers.extend(sc)
+            backgrounds.extend(sb)
+            logos.extend(sl)
         elif isinstance(sgdb_outcome, Exception):
             logger.debug("SGDB enrich failed: %s", sgdb_outcome)
-
-        if include_sgdb and not self.is_source_available("steamgriddb"):
-            warnings.append("SteamGridDB 未配置")
 
         # 2. 汇集各元数据来源的简介与图片
         for sid, outcome in zip(meta_sources, meta_outcomes):
             if isinstance(outcome, Exception) or outcome is None:
                 continue
-            det = outcome
-            src_label = SOURCE_DISPLAY_NAMES.get(sid, sid.upper())
+            d_list, c_list, b_list, l_list = self._collect_meta_enrich_payload(
+                sid,
+                outcome,
+                mode=mode,
+                merged_ext=merged_ext,
+                seen_cover_urls=seen_cover_urls,
+                seen_bg_urls=seen_bg_urls,
+                seen_logo_urls=seen_logo_urls,
+            )
+            descriptions.extend(d_list)
+            covers.extend(c_list)
+            backgrounds.extend(b_list)
+            logos.extend(l_list)
 
-            # 收敛外站 ID
-            for k, v in normalize_external_ids(det.external_ids).items():
-                if v and k not in merged_ext:
-                    merged_ext[k] = v
-            if det.source_id and sid not in merged_ext:
-                merged_ext[sid] = det.source_id
-
-            if mode in ("all", "description") and (
-                det.description or det.tags or det.developers or det.release_date
-            ):
-                descriptions.append(
-                    {
-                        "source": sid,
-                        "source_name": src_label,
-                        "source_id": det.source_id,
-                        "source_url": det.source_url,
-                        "title": det.title,
-                        "original_title": det.original_title,
-                        "description": det.description,
-                        "developers": det.developers,
-                        "publishers": det.publishers,
-                        "release_date": det.release_date,
-                        "tags": det.tags,
-                        "has_chinese": has_chinese(det.description),
-                        "external_ids": normalize_external_ids(det.external_ids),
-                    }
-                )
-
-            if mode in ("all", "covers"):
-                if det.cover_url and det.cover_url not in seen_cover_urls:
-                    seen_cover_urls.add(det.cover_url)
-                    digest = hashlib.sha1(f"{sid}:cover:{det.cover_url}".encode()).hexdigest()[:12]
-                    covers.append(
-                        {
-                            "id": f"{sid}-cover-{digest}",
-                            "source": sid,
-                            "source_name": src_label,
-                            "url": det.cover_url,
-                            "thumb_url": det.cover_url,
-                            "title": det.title,
-                            "width": None,
-                            "height": None,
-                            "kind": "cover",
-                        }
-                    )
-                if det.background_url and det.background_url not in seen_bg_urls:
-                    seen_bg_urls.add(det.background_url)
-                    digest = hashlib.sha1(f"{sid}:bg:{det.background_url}".encode()).hexdigest()[:12]
-                    backgrounds.append(
-                        {
-                            "id": f"{sid}-bg-{digest}",
-                            "source": sid,
-                            "source_name": src_label,
-                            "url": det.background_url,
-                            "thumb_url": det.background_url,
-                            "title": det.title,
-                            "width": None,
-                            "height": None,
-                            "kind": "background",
-                        }
-                    )
-                if det.logo_url and det.logo_url not in seen_logo_urls:
-                    seen_logo_urls.add(det.logo_url)
-                    digest = hashlib.sha1(f"{sid}:logo:{det.logo_url}".encode()).hexdigest()[:12]
-                    logos.append(
-                        {
-                            "id": f"{sid}-logo-{digest}",
-                            "source": sid,
-                            "source_name": src_label,
-                            "url": det.logo_url,
-                            "thumb_url": det.logo_url,
-                            "title": det.title,
-                            "width": None,
-                            "height": None,
-                            "kind": "logo",
-                        }
-                    )
-
-        # 中文简介优先排序（YMGal / Kungal / TouchGal / Bangumi 优先）
-        zh_priority = {
-            "ymgal": 0,
-            "kungal": 1,
-            "touchgal": 2,
-            "bangumi": 3,
-            "steam": 4,
-            "vndb": 5,
-            "dlsite": 6,
-            "igdb": 7,
-        }
         descriptions.sort(
             key=lambda d: (
                 0 if d["has_chinese"] and d["description"] else (1 if d["description"] else 2),
-                zh_priority.get(d["source"], 99),
+                self._ENRICH_ZH_PRIORITY.get(d["source"], 99),
             )
         )
 
@@ -959,8 +1316,156 @@ class ScraperManager:
             "backgrounds": backgrounds,
             "logos": logos,
             "merged_external_ids": normalize_external_ids(merged_ext),
-            "sgdb_configured": self.is_source_available("steamgriddb"),
-            "warnings": warnings,
+            "sgdb_configured": plan["sgdb_configured"],
+            "warnings": plan["warnings"],
+        }
+
+    async def enrich_stream(
+        self,
+        *,
+        title: str,
+        original_title: str = "",
+        aliases: list[str] | None = None,
+        release_date: str = "",
+        source: str = "",
+        source_id: str = "",
+        external_ids: dict[str, str] | None = None,
+        target_sources: list[str] | None = None,
+        mode: str = "all",
+    ) -> AsyncIterator[dict[str, Any]]:
+        """流式跨源字段与封面补全：每完成 1 个源立刻推送新增简介与视觉资产。"""
+        plan = self._build_enrich_plan(
+            title=title,
+            original_title=original_title,
+            aliases=aliases,
+            release_date=release_date,
+            source=source,
+            source_id=source_id,
+            external_ids=external_ids,
+            target_sources=target_sources,
+            mode=mode,
+        )
+        norm_ext = plan["norm_ext"]
+        sgdb_configured = plan["sgdb_configured"]
+        warnings: list[str] = plan["warnings"]
+        meta_sources: list[str] = plan["meta_sources"]
+        has_sgdb_task: bool = plan["has_sgdb_task"]
+
+        all_source_ids = list(meta_sources) + (["steamgriddb"] if has_sgdb_task else [])
+        total_count = len(all_source_ids)
+
+        yield {
+            "event": "meta",
+            "data": {
+                "sources": all_source_ids,
+                "total_count": total_count,
+                "sgdb_configured": sgdb_configured,
+                "warnings": warnings,
+            },
+        }
+        if total_count == 0:
+            yield {
+                "event": "done",
+                "data": {
+                    "merged_external_ids": norm_ext,
+                    "sgdb_configured": sgdb_configured,
+                    "warnings": warnings,
+                    "completed_count": 0,
+                    "total_count": 0,
+                },
+            }
+            return
+
+        async def _run_meta(sid: str) -> tuple[str, str, Any]:
+            try:
+                det = await self._fetch_enrich_meta_source(
+                    sid,
+                    norm_ext=norm_ext,
+                    search_term_primary=plan["search_term_primary"],
+                    search_term_alt=plan["search_term_alt"],
+                    title=title,
+                    original_title=original_title,
+                    ref_titles=plan["ref_titles"],
+                    ref_year=plan["ref_year"],
+                )
+                return ("meta", sid, det)
+            except Exception as exc:
+                logger.debug("Enrich stream meta %s failed: %s", sid, exc)
+                return ("meta", sid, None)
+
+        async def _run_sgdb() -> tuple[str, str, Any]:
+            try:
+                res = await self._fetch_enrich_sgdb_visuals(
+                    query=plan["search_term_primary"] or title,
+                    steam_appid=norm_ext.get("steam", ""),
+                )
+                return ("sgdb", "steamgriddb", res)
+            except Exception as exc:
+                logger.debug("Enrich stream SGDB failed: %s", exc)
+                return ("sgdb", "steamgriddb", {"covers": [], "backgrounds": [], "logos": []})
+
+        tasks = [asyncio.create_task(_run_meta(sid)) for sid in meta_sources]
+        if has_sgdb_task:
+            tasks.append(asyncio.create_task(_run_sgdb()))
+
+        seen_cover_urls: set[str] = set()
+        seen_bg_urls: set[str] = set()
+        seen_logo_urls: set[str] = set()
+        merged_ext = dict(norm_ext)
+        completed_count = 0
+
+        try:
+            for fut in asyncio.as_completed(tasks):
+                kind, sid, payload = await fut
+                completed_count += 1
+
+                chunk_descs: list[dict[str, Any]] = []
+                chunk_covers: list[dict[str, Any]] = []
+                chunk_bgs: list[dict[str, Any]] = []
+                chunk_logos: list[dict[str, Any]] = []
+
+                if kind == "sgdb" and isinstance(payload, dict):
+                    chunk_covers, chunk_bgs, chunk_logos = self._collect_sgdb_visuals(
+                        payload, seen_cover_urls, seen_bg_urls, seen_logo_urls
+                    )
+                elif kind == "meta" and isinstance(payload, ScraperGameDetail):
+                    chunk_descs, chunk_covers, chunk_bgs, chunk_logos = self._collect_meta_enrich_payload(
+                        sid,
+                        payload,
+                        mode=mode,
+                        merged_ext=merged_ext,
+                        seen_cover_urls=seen_cover_urls,
+                        seen_bg_urls=seen_bg_urls,
+                        seen_logo_urls=seen_logo_urls,
+                    )
+
+                yield {
+                    "event": "chunk",
+                    "data": {
+                        "source": sid,
+                        "descriptions": chunk_descs,
+                        "covers": chunk_covers,
+                        "backgrounds": chunk_bgs,
+                        "logos": chunk_logos,
+                        "merged_external_ids": normalize_external_ids(merged_ext),
+                        "completed_count": completed_count,
+                        "total_count": total_count,
+                    },
+                }
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+
+        yield {
+            "event": "done",
+            "data": {
+                "merged_external_ids": normalize_external_ids(merged_ext),
+                "sgdb_configured": sgdb_configured,
+                "warnings": warnings,
+                "completed_count": completed_count,
+                "total_count": total_count,
+            },
         }
 
     async def test_source(self, source: str, timeout: float = 6.0) -> dict[str, Any]:

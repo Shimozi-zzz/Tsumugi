@@ -7,11 +7,13 @@ import string
 import sys
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.api.scraper import SSE_HEADERS, _background_download_screenshots, _format_sse
 from backend.api.settings import DEFAULT_SETTINGS
 from backend.core.os_adapter import os_adapter
 from backend.core.scraper_settings import load_scraper_settings
@@ -95,20 +97,13 @@ async def scan_directory(
     }
 
 
-@router.post("/batch-import")
-async def batch_import_games(
-    payload: BatchImportRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """批量导入扫描出的本地游戏（支持可选自动并发刮削元数据与视觉资产）"""
-    if not payload.items:
-        return {"imported_count": 0, "games": []}
+def _invalidate_backdrop_cache() -> None:
+    from backend.api.media import invalidate_backdrop_cache
 
-    try:
-        await asyncio.to_thread(create_auto_snapshot, tag="pre_import", force=True)
-    except Exception as exc:
-        logger.warning("Pre-batch-import safety snapshot skipped: %s", exc)
+    invalidate_backdrop_cache()
 
+
+async def _load_batch_scraper_config(db: AsyncSession) -> tuple[MetadataAggregator, str]:
     settings_rows = (await db.execute(select(AppStateSetting))).scalars().all()
     cfg = {**DEFAULT_SETTINGS, **{row.key: row.value for row in settings_rows}}
     proxy_url = str(cfg.get("proxy_url") or "")
@@ -121,93 +116,102 @@ async def batch_import_games(
         allow_nsfw=allow_nsfw,
         scraper_settings=load_scraper_settings(db_cfg=cfg),
     )
+    return aggregator, proxy_url
 
-    imported_ids: list[int] = []
-    errors: list[dict[str, str]] = []
 
-    for item in payload.items:
+def _build_game_from_batch_item(
+    item: Any,
+    scraped_item: Any,
+    matched_sources: list[str],
+) -> Game:
+    final_title = (
+        scraped_item.title
+        if scraped_item and scraped_item.title
+        else item.title.strip()
+    )
+    game = Game(
+        title=final_title,
+        sub_title=scraped_item.sub_title if scraped_item else "",
+        pinyin_initials=generate_pinyin_initials(final_title),
+        developer=scraped_item.developer if scraped_item else "",
+        publisher=scraped_item.publisher if scraped_item else "",
+        release_date=scraped_item.release_date if scraped_item else "",
+        synopsis=scraped_item.synopsis if scraped_item else "",
+        tags=scraped_item.tags if scraped_item else [],
+        status="todo",
+        edition=item.edition or "collector",
+        is_nsfw=scraped_item.is_nsfw if scraped_item else False,
+        source_platform=normalize_platform_badge(
+            scraped_item.source if (scraped_item and matched_sources) else "PC",
+            scraped_item.extra_ids if scraped_item else None,
+        ),
+        bangumi_id=(
+            str(
+                scraped_item.bangumi_id
+                or (scraped_item.extra_ids or {}).get("bgm")
+                or (scraped_item.extra_ids or {}).get("bangumi")
+                or ""
+            ).strip()
+            if scraped_item
+            else ""
+        ),
+        external_ids=scraped_item.extra_ids if scraped_item else {},
+        locked_fields=[],
+    )
+    game.media = GameMediaPath(
+        exe_path=item.exe_path.strip(),
+        launch_mode=item.launch_mode or "direct",
+        save_dir=item.save_dir.strip(),
+        screenshot_dir=item.screenshot_dir.strip(),
+        pv_url_or_path=scraped_item.pv_url if scraped_item else "",
+    )
+    game.play_record = PlayRecord(total_seconds=0)
+    return game
+
+
+async def _download_single_batch_asset(
+    dl_sem: asyncio.Semaphore,
+    game_obj: Game,
+    s_item: Any,
+    proxy_url: str,
+) -> tuple[Game, dict[str, str]]:
+    async with dl_sem:
         try:
-            scraped_item = None
-            matched_sources: list[str] = []
-            if payload.auto_scrape:
-                agg = await aggregator.aggregate_detail(keyword=item.title)
-                if agg["matched_sources"]:
-                    scraped_item = agg["item"]
-                    matched_sources = agg["matched_sources"]
-
-            final_title = (
-                scraped_item.title
-                if scraped_item and scraped_item.title
-                else item.title.strip()
+            downloaded = await download_game_assets(
+                game_id=game_obj.id,
+                cover_url=s_item.cover_url,
+                logo_url=s_item.logo_url,
+                hero_bg_url=s_item.hero_bg_url,
+                pv_url=s_item.pv_url,
+                screenshots=s_item.screenshots,
+                proxy_url=proxy_url,
+                download_screenshots=False,
             )
-            game = Game(
-                title=final_title,
-                sub_title=scraped_item.sub_title if scraped_item else "",
-                pinyin_initials=generate_pinyin_initials(final_title),
-                developer=scraped_item.developer if scraped_item else "",
-                publisher=scraped_item.publisher if scraped_item else "",
-                release_date=scraped_item.release_date if scraped_item else "",
-                synopsis=scraped_item.synopsis if scraped_item else "",
-                tags=scraped_item.tags if scraped_item else [],
-                status="todo",
-                edition=item.edition or "collector",
-                is_nsfw=scraped_item.is_nsfw if scraped_item else False,
-                source_platform=normalize_platform_badge(
-                    scraped_item.source if (scraped_item and matched_sources) else "PC",
-                    scraped_item.extra_ids if scraped_item else None,
-                ),
-                bangumi_id=(
-                    str(
-                        scraped_item.bangumi_id
-                        or (scraped_item.extra_ids or {}).get("bgm")
-                        or (scraped_item.extra_ids or {}).get("bangumi")
-                        or ""
-                    ).strip()
-                    if scraped_item
-                    else ""
-                ),
-                external_ids=scraped_item.extra_ids if scraped_item else {},
-                locked_fields=[],
-            )
-            game.media = GameMediaPath(
-                exe_path=item.exe_path.strip(),
-                launch_mode=item.launch_mode or "direct",
-                save_dir=item.save_dir.strip(),
-                screenshot_dir=item.screenshot_dir.strip(),
-                pv_url_or_path=scraped_item.pv_url if scraped_item else "",
-            )
-            game.play_record = PlayRecord(total_seconds=0)
-
-            db.add(game)
-            await db.flush()
-
-            if scraped_item:
-                downloaded = await download_game_assets(
-                    game_id=game.id,
-                    cover_url=scraped_item.cover_url,
-                    logo_url=scraped_item.logo_url,
-                    hero_bg_url=scraped_item.hero_bg_url,
-                    pv_url=scraped_item.pv_url,
-                    screenshots=scraped_item.screenshots,
-                    proxy_url=proxy_url,
-                    download_screenshots=not bool(item.screenshot_dir.strip()),
-                    max_screenshots=6,
-                )
-                if downloaded.get("cover_path"):
-                    game.media.cover_path = downloaded["cover_path"]
-                if downloaded.get("cover_thumb_path"):
-                    game.media.cover_thumb_path = downloaded["cover_thumb_path"]
-                if downloaded.get("logo_path"):
-                    game.media.logo_path = downloaded["logo_path"]
-                if downloaded.get("hero_bg_path"):
-                    game.media.hero_bg_path = downloaded["hero_bg_path"]
-                if not game.media.screenshot_dir and downloaded.get("downloaded_screenshot_dir"):
-                    game.media.screenshot_dir = downloaded["downloaded_screenshot_dir"]
-
-            imported_ids.append(game.id)
+            return game_obj, downloaded
         except Exception as exc:
-            errors.append({"title": item.title, "error": str(exc)})
+            logger.warning("Batch asset download failed for %r: %s", game_obj.title, exc)
+            return game_obj, {}
 
+
+def _apply_downloaded_assets_to_game(game_obj: Game, downloaded: dict[str, str]) -> None:
+    if not game_obj.media or not downloaded:
+        return
+    if downloaded.get("cover_path"):
+        game_obj.media.cover_path = downloaded["cover_path"]
+    if downloaded.get("cover_thumb_path"):
+        game_obj.media.cover_thumb_path = downloaded["cover_thumb_path"]
+    if downloaded.get("logo_path"):
+        game_obj.media.logo_path = downloaded["logo_path"]
+    if downloaded.get("hero_bg_path"):
+        game_obj.media.hero_bg_path = downloaded["hero_bg_path"]
+
+
+async def _finalize_batch_commit(
+    db: AsyncSession,
+    imported_ids: list[int],
+    asset_targets: list[tuple[Any, Game, Any]],
+    proxy_url: str,
+) -> None:
     if imported_ids:
         setting = await db.get(AppStateSetting, "last_active_game_id")
         if setting:
@@ -216,11 +220,227 @@ async def batch_import_games(
             db.add(AppStateSetting(key="last_active_game_id", value=imported_ids[-1]))
 
     await db.commit()
+    if imported_ids:
+        _invalidate_backdrop_cache()
+
+    for item, game_obj, scraped_item in asset_targets:
+        if not item.screenshot_dir.strip() and getattr(scraped_item, "screenshots", None):
+            asyncio.create_task(
+                _background_download_screenshots(
+                    game_id=game_obj.id,
+                    screenshots=list(scraped_item.screenshots),
+                    proxy_url=proxy_url,
+                    max_screenshots=6,
+                )
+            )
+
+
+@router.post("/batch-import")
+async def batch_import_games(
+    payload: BatchImportRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """批量导入扫描出的本地游戏（支持可选自动并发刮削元数据与视觉资产）"""
+    if not payload.items:
+        return {"imported_count": 0, "imported_ids": [], "errors": [], "games": []}
+
+    try:
+        await asyncio.to_thread(create_auto_snapshot, tag="pre_import", force=True)
+    except Exception as exc:
+        logger.warning("Pre-batch-import safety snapshot skipped: %s", exc)
+
+    aggregator, proxy_url = await _load_batch_scraper_config(db)
+
+    imported_ids: list[int] = []
+    errors: list[dict[str, str]] = []
+
+    # 1. 有界并发刮削元数据（纯网络 I/O，不跨协程触碰 SQLAlchemy AsyncSession）
+    scraped_results: list[tuple[Any, list[str], str | None]] = []
+    if payload.auto_scrape:
+        scrape_sem = asyncio.Semaphore(4)
+
+        async def _scrape_one(it: Any) -> tuple[Any, list[str], str | None]:
+            async with scrape_sem:
+                try:
+                    agg = await aggregator.aggregate_detail(keyword=it.title)
+                    if agg.get("matched_sources"):
+                        return agg["item"], list(agg["matched_sources"]), None
+                    return None, [], None
+                except Exception as exc:
+                    return None, [], str(exc)
+
+        scraped_results = list(await asyncio.gather(*[_scrape_one(it) for it in payload.items]))
+    else:
+        scraped_results = [(None, [], None) for _ in payload.items]
+
+    # 2. 单协程顺序创建数据库条目并 flush 获取 game.id
+    created_records: list[tuple[Any, Game, Any]] = []
+    for item, (scraped_item, matched_sources, scrape_err) in zip(payload.items, scraped_results):
+        try:
+            if scrape_err:
+                logger.warning("Batch auto-scrape failed for %r: %s", item.title, scrape_err)
+
+            game = _build_game_from_batch_item(item, scraped_item, matched_sources)
+            db.add(game)
+            await db.flush()
+            imported_ids.append(game.id)
+            created_records.append((item, game, scraped_item))
+        except Exception as exc:
+            errors.append({"title": item.title, "error": str(exc)})
+
+    # 3. 有界并发下载 Cover / Logo / Hero，截图交由后台任务异步拉取
+    asset_targets = [(item, game, scraped_item) for item, game, scraped_item in created_records if scraped_item]
+    if asset_targets:
+        dl_sem = asyncio.Semaphore(4)
+        dl_outcomes = await asyncio.gather(
+            *[
+                _download_single_batch_asset(dl_sem, game_obj, s_item, proxy_url)
+                for _it, game_obj, s_item in asset_targets
+            ]
+        )
+        for game_obj, downloaded in dl_outcomes:
+            _apply_downloaded_assets_to_game(game_obj, downloaded)
+
+    await _finalize_batch_commit(db, imported_ids, asset_targets, proxy_url)
     return {
         "imported_count": len(imported_ids),
         "imported_ids": imported_ids,
         "errors": errors,
     }
+
+
+@router.post("/batch-import/stream")
+async def batch_import_games_stream(
+    payload: BatchImportRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """SSE 流式批量导入：分阶段实时推送 scraping / saving / downloading 进度，避免前端盲等"""
+    total = len(payload.items)
+
+    async def _event_gen():
+        yield _format_sse("meta", {"total": total, "auto_scrape": payload.auto_scrape})
+        if total == 0:
+            yield _format_sse("done", {"imported_count": 0, "imported_ids": [], "errors": []})
+            return
+
+        try:
+            await asyncio.to_thread(create_auto_snapshot, tag="pre_import", force=True)
+        except Exception as exc:
+            logger.warning("Pre-batch-import safety snapshot skipped: %s", exc)
+
+        aggregator, proxy_url = await _load_batch_scraper_config(db)
+
+        imported_ids: list[int] = []
+        errors: list[dict[str, str]] = []
+
+        # 1. 有界并发刮削元数据（每完成 1 项推送一次 progress chunk）
+        scraped_results: list[tuple[Any, list[str], str | None]] = [(None, [], None) for _ in payload.items]
+        if payload.auto_scrape:
+            scrape_sem = asyncio.Semaphore(4)
+
+            async def _scrape_one(idx: int, it: Any) -> tuple[int, Any, list[str], str | None, str]:
+                async with scrape_sem:
+                    try:
+                        agg = await aggregator.aggregate_detail(keyword=it.title)
+                        if agg.get("matched_sources"):
+                            return idx, agg["item"], list(agg["matched_sources"]), None, it.title
+                        return idx, None, [], None, it.title
+                    except Exception as exc:
+                        return idx, None, [], str(exc), it.title
+
+            scrape_tasks = [asyncio.create_task(_scrape_one(i, it)) for i, it in enumerate(payload.items)]
+            done_scrape = 0
+            try:
+                for fut in asyncio.as_completed(scrape_tasks):
+                    idx, s_item, matched, s_err, raw_title = await fut
+                    scraped_results[idx] = (s_item, matched, s_err)
+                    done_scrape += 1
+                    if await request.is_disconnected():
+                        return
+                    yield _format_sse(
+                        "chunk",
+                        {
+                            "phase": "scraping",
+                            "completed": done_scrape,
+                            "total": total,
+                            "current_title": raw_title,
+                        },
+                    )
+            finally:
+                for t in scrape_tasks:
+                    if not t.done():
+                        t.cancel()
+
+        # 2. 单协程顺序写库并 flush 获取 game.id
+        created_records: list[tuple[Any, Game, Any]] = []
+        for idx, (item, (scraped_item, matched_sources, scrape_err)) in enumerate(
+            zip(payload.items, scraped_results), start=1
+        ):
+            if await request.is_disconnected():
+                return
+            try:
+                if scrape_err:
+                    logger.warning("Batch auto-scrape failed for %r: %s", item.title, scrape_err)
+                game = _build_game_from_batch_item(item, scraped_item, matched_sources)
+                db.add(game)
+                await db.flush()
+                imported_ids.append(game.id)
+                created_records.append((item, game, scraped_item))
+            except Exception as exc:
+                errors.append({"title": item.title, "error": str(exc)})
+            yield _format_sse(
+                "chunk",
+                {
+                    "phase": "saving",
+                    "completed": idx,
+                    "total": total,
+                    "current_title": (scraped_item.title if scraped_item and scraped_item.title else item.title),
+                },
+            )
+
+        # 3. 有界并发下载 Cover / Logo / Hero
+        asset_targets = [(item, game, scraped_item) for item, game, scraped_item in created_records if scraped_item]
+        if asset_targets:
+            dl_sem = asyncio.Semaphore(4)
+            dl_total = len(asset_targets)
+            dl_tasks = [
+                asyncio.create_task(_download_single_batch_asset(dl_sem, g_obj, s_it, proxy_url))
+                for _it, g_obj, s_it in asset_targets
+            ]
+            done_dl = 0
+            try:
+                for fut in asyncio.as_completed(dl_tasks):
+                    game_obj, downloaded = await fut
+                    _apply_downloaded_assets_to_game(game_obj, downloaded)
+                    done_dl += 1
+                    if await request.is_disconnected():
+                        break
+                    yield _format_sse(
+                        "chunk",
+                        {
+                            "phase": "downloading",
+                            "completed": done_dl,
+                            "total": dl_total,
+                            "current_title": game_obj.title,
+                        },
+                    )
+            finally:
+                for t in dl_tasks:
+                    if not t.done():
+                        t.cancel()
+
+        await _finalize_batch_commit(db, imported_ids, asset_targets, proxy_url)
+        yield _format_sse(
+            "done",
+            {
+                "imported_count": len(imported_ids),
+                "imported_ids": imported_ids,
+                "errors": errors,
+            },
+        )
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 # ──────────────────── 3. 存档目录一键快照备份与恢复 ────────────────────

@@ -9,6 +9,7 @@ import httpx
 import yt_dlp
 
 from backend.core.config import ASSETS_DIR, DATA_DIR
+from backend.core.http_client import build_pooled_async_client
 from backend.scrapers.bilibili import (
     BILIBILI_REFERER,
     BILIBILI_USER_AGENT,
@@ -133,18 +134,27 @@ async def _search_bilibili_op(
         return []
     titles = [t for t in (game_titles or [cleaned]) if t and t.strip()]
 
+    batches = await asyncio.gather(
+        *[
+            search_bilibili_videos(
+                f"{cleaned} {suffix}",
+                page_size=8,
+                min_duration=MIN_DURATION_SEC,
+                max_duration=MAX_DURATION_SEC,
+                proxy_url=proxy_url,
+                game_titles=titles,
+                kind="op",
+            )
+            for suffix in ("OP", "主题曲")
+        ],
+        return_exceptions=True,
+    )
+
     merged: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for suffix in ("OP", "主题曲"):
-        raw_items = await search_bilibili_videos(
-            f"{cleaned} {suffix}",
-            page_size=8,
-            min_duration=MIN_DURATION_SEC,
-            max_duration=MAX_DURATION_SEC,
-            proxy_url=proxy_url,
-            game_titles=titles,
-            kind="op",
-        )
+    for raw_items in batches:
+        if not isinstance(raw_items, list):
+            continue
         for it in raw_items:
             if it["url"] in seen_urls:
                 continue
@@ -163,8 +173,6 @@ async def _search_bilibili_op(
             )
             if len(merged) >= 6:
                 return merged
-        if len(merged) >= 4:
-            break
     return merged[:6]
 
 
@@ -210,9 +218,9 @@ async def _search_itunes_jp(query: str, proxy_url: str) -> list[dict[str, Any]]:
         "limit": 3,
     }
     try:
-        async with httpx.AsyncClient(
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
             timeout=6.0,
-            proxy=proxy_url or None,
             follow_redirects=True,
         ) as client:
             resp = await client.get(url, params=params)
@@ -313,9 +321,9 @@ async def _download_direct_audio(
     ext = Path(parsed.path).suffix.lower()
     if ext not in DIRECT_AUDIO_EXTS:
         ext = ".m4a"
-    async with httpx.AsyncClient(
+    async with build_pooled_async_client(
+        proxy_url=proxy_url,
         timeout=20.0,
-        proxy=proxy_url or None,
         follow_redirects=True,
     ) as client:
         resp = await client.get(url)

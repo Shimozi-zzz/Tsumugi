@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import logging
@@ -8,6 +9,8 @@ import time
 from typing import Any
 
 import httpx
+
+from backend.core.http_client import build_pooled_async_client
 
 from backend.scrapers.base import (
     BaseScraper,
@@ -193,10 +196,10 @@ async def fetch_steam_trailers(
     try:
         if client is not None:
             return await _run(client)
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(12.0),
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=12.0,
             follow_redirects=True,
-            proxy=(proxy_url.strip() or None),
         ) as owned:
             return await _run(owned)
     except Exception as exc:
@@ -258,10 +261,10 @@ async def match_steam_appid(
     try:
         if client is not None:
             return await _search_best(client)
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(12.0),
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=12.0,
             follow_redirects=True,
-            proxy=(proxy_url.strip() or None),
         ) as owned:
             return await _search_best(owned)
     except Exception as exc:
@@ -409,22 +412,25 @@ class SteamScraper(BaseScraper):
                 hero_candidate = f"{STEAM_CDN_BASE}/{appid}/library_hero.jpg"
                 logo_candidate = f"{STEAM_CDN_BASE}/{appid}/logo.png"
 
+                ok_v2, ok_v1, ok_hero, ok_logo = await asyncio.gather(
+                    self._check_url_exists(client, vertical_2x),
+                    self._check_url_exists(client, vertical_1x),
+                    self._check_url_exists(client, hero_candidate),
+                    self._check_url_exists(client, logo_candidate),
+                )
+
                 cover_url = info.get("header_image") or ""
-                if await self._check_url_exists(client, vertical_2x):
+                if ok_v2:
                     cover_url = vertical_2x
-                elif await self._check_url_exists(client, vertical_1x):
+                elif ok_v1:
                     cover_url = vertical_1x
 
                 hero_bg_url = (
                     hero_candidate
-                    if await self._check_url_exists(client, hero_candidate)
+                    if ok_hero
                     else (info.get("background_raw") or info.get("background") or "")
                 )
-                logo_url = (
-                    logo_candidate
-                    if await self._check_url_exists(client, logo_candidate)
-                    else ""
-                )
+                logo_url = logo_candidate if ok_logo else ""
         except Exception as exc:
             logger.warning("Steam get_detail failed for %r: %s", appid, exc)
             return None

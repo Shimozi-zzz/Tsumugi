@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 import httpx
 
 from backend.core.config import ASSETS_DIR, DATA_DIR
+from backend.core.http_client import build_pooled_async_client
 from backend.services.media_service import save_game_asset_bytes
 
 logger = logging.getLogger("tsumugi.services.asset_downloader")
@@ -37,7 +38,7 @@ async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> tuple[bytes, str]
     if not url or not url.startswith(("http://", "https://")):
         return None
     try:
-        resp = await client.get(url)
+        resp = await client.get(url, headers=_build_asset_headers(url))
         resp.raise_for_status()
         if not resp.content:
             return None
@@ -95,11 +96,11 @@ async def download_single_image_asset(
     if storage_type not in {"cover", "logo", "hero", "custom_spine"}:
         raise ValueError(f"不支持的图片资产类型: {asset_type}")
 
-    async with httpx.AsyncClient(
+    async with build_pooled_async_client(
+        proxy_url=proxy_url,
         headers=_build_asset_headers(cleaned_url),
         timeout=httpx.Timeout(30.0, connect=10.0),
         follow_redirects=True,
-        proxy=(proxy_url.strip() or None),
     ) as client:
         resp = await client.get(cleaned_url)
         resp.raise_for_status()
@@ -111,12 +112,57 @@ async def download_single_image_asset(
             raise ValueError(f"目标链接未返回图片内容 ({content_type})")
         ext = _guess_extension(cleaned_url, content_type, default=".png")
 
-    return save_game_asset_bytes(
+    return await asyncio.to_thread(
+        save_game_asset_bytes,
         game_id=game_id,
         asset_type=storage_type,
         filename=f"{storage_type}{ext}",
         content=content,
     )
+
+
+async def download_game_screenshots(
+    game_id: int,
+    screenshots: list[str] | None,
+    proxy_url: str = "",
+    max_screenshots: int = 8,
+) -> str:
+    """并发下载作品预览截图至 data/assets/{game_id}/screenshots/，返回相对路径。"""
+    ss_urls = [u for u in (screenshots or []) if u][:max_screenshots]
+    if not ss_urls:
+        return ""
+
+    ss_dir = ASSETS_DIR / str(game_id) / "screenshots"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+    headers = {
+        "User-Agent": "TsumugiGameLibrary/0.3 (https://github.com/tsumugi-local)",
+        "Accept": "*/*",
+    }
+
+    async with build_pooled_async_client(
+        proxy_url=proxy_url,
+        headers=headers,
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        follow_redirects=True,
+    ) as client:
+        async def _download_ss(idx: int, url: str) -> bool:
+            fetched = await _fetch_bytes(client, url)
+            if not fetched:
+                return False
+            content, ext = fetched
+            target = ss_dir / f"cg_{idx + 1:02d}{ext}"
+            try:
+                await asyncio.to_thread(target.write_bytes, content)
+                return True
+            except OSError as exc:
+                logger.warning("Failed writing screenshot %s: %s", target, exc)
+                return False
+
+        await asyncio.gather(*[_download_ss(i, u) for i, u in enumerate(ss_urls)], return_exceptions=True)
+
+    if any(ss_dir.iterdir()):
+        return ss_dir.relative_to(DATA_DIR).as_posix()
+    return ""
 
 
 async def download_game_assets(
@@ -143,11 +189,11 @@ async def download_game_assets(
         "Accept": "*/*",
     }
 
-    async with httpx.AsyncClient(
+    async with build_pooled_async_client(
+        proxy_url=proxy_url,
         headers=headers,
         timeout=httpx.Timeout(30.0, connect=10.0),
         follow_redirects=True,
-        proxy=(proxy_url.strip() or None),
     ) as client:
         asset_jobs: list[tuple[str, str]] = []
         if cover_url and "cover" not in skip:
@@ -163,7 +209,8 @@ async def download_game_assets(
                 return
             content, ext = fetched
             try:
-                saved = save_game_asset_bytes(
+                saved = await asyncio.to_thread(
+                    save_game_asset_bytes,
                     game_id=game_id,
                     asset_type=asset_type,
                     filename=f"{asset_type}{ext}",
@@ -202,7 +249,7 @@ async def download_game_assets(
                 content, ext = fetched
                 target = ss_dir / f"cg_{idx + 1:02d}{ext}"
                 try:
-                    target.write_bytes(content)
+                    await asyncio.to_thread(target.write_bytes, content)
                     return True
                 except OSError as exc:
                     logger.warning("Failed writing screenshot %s: %s", target, exc)

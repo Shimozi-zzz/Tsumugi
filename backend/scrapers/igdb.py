@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import logging
 import re
 import time
 from typing import Any
+import weakref
 
 import httpx
 
@@ -42,6 +44,19 @@ _IGDB_FIELDS = (
 
 # 进程级 Twitch App Access Token 缓存：key = (client_id, client_secret) -> (token, expire_ts)
 _TWITCH_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_TWITCH_TOKEN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_twitch_token_lock() -> asyncio.Lock | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    lock = _TWITCH_TOKEN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TWITCH_TOKEN_LOCKS[loop] = lock
+    return lock
 
 
 def _igdb_image_url(image_id: str | None, size: str = "t_cover_big_2x") -> str:
@@ -117,21 +132,34 @@ class IGDBScraper(BaseScraper):
             if token and exp > now + 60:
                 return token
 
-        resp = await client.post(
-            TWITCH_OAUTH_URL,
-            params={
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "grant_type": "client_credentials",
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        token = str(data.get("access_token") or "").strip()
-        expires_in = int(data.get("expires_in") or 3600)
-        if token:
-            _TWITCH_TOKEN_CACHE[cache_key] = (token, now + max(120, expires_in - 120))
-        return token
+        async def _fetch_token() -> str:
+            now_inner = time.monotonic()
+            if not force_refresh and cache_key in _TWITCH_TOKEN_CACHE:
+                token_inner, exp_inner = _TWITCH_TOKEN_CACHE[cache_key]
+                if token_inner and exp_inner > now_inner + 60:
+                    return token_inner
+
+            resp = await client.post(
+                TWITCH_OAUTH_URL,
+                params={
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "grant_type": "client_credentials",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            token_val = str(data.get("access_token") or "").strip()
+            expires_in = int(data.get("expires_in") or 3600)
+            if token_val:
+                _TWITCH_TOKEN_CACHE[cache_key] = (token_val, now_inner + max(120, expires_in - 120))
+            return token_val
+
+        lock = _get_twitch_token_lock()
+        if lock is None:
+            return await _fetch_token()
+        async with lock:
+            return await _fetch_token()
 
     async def _query_games(self, body: str) -> list[dict[str, Any]]:
         if not self.is_configured():

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import time
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlparse
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.core.config import DATA_DIR, WALLPAPERS_DIR
+from backend.core.http_client import build_pooled_async_client, get_cached_proxy_url
 from backend.core.os_adapter import os_adapter
 from backend.db.database import get_db
 from backend.db.models import AppStateSetting, Game, GameMediaPath
@@ -67,6 +69,13 @@ VIDEO_MEDIA_TYPES = {
 }
 BACKDROP_THUMB_WIDTH = 480
 MAX_FILES_PER_FOLDER = 300
+BACKDROP_CACHE_TTL_SEC = 60.0
+_BACKDROP_POOL_CACHE: dict[bool, tuple[list[dict], float]] = {}
+
+
+def invalidate_backdrop_cache() -> None:
+    """清空随机背景扫描缓存（作品新增、删档或素材更新后调用）。"""
+    _BACKDROP_POOL_CACHE.clear()
 
 
 def _resolve_data_path(raw: str) -> Path:
@@ -182,6 +191,7 @@ async def upload_game_asset(
         game.media.bgm_mode = "download"
 
     await db.commit()
+    invalidate_backdrop_cache()
     return {"game_id": game_id, "asset_type": asset_type, **saved}
 
 
@@ -408,13 +418,12 @@ async def proxy_media_resource(
         raise HTTPException(status_code=400, detail=str(exc))
 
     target_url = normalize_steam_media_https(validated)
-    proxy_row = await db.get(AppStateSetting, "proxy_url")
-    proxy_url = str(proxy_row.value or "").strip() if proxy_row else ""
+    proxy_url = await get_cached_proxy_url(db)
 
     req_headers = build_media_proxy_headers(target_url, range_header=range_header)
-    client = httpx.AsyncClient(
+    client = build_pooled_async_client(
+        proxy_url=proxy_url,
         timeout=httpx.Timeout(15.0, read=60.0),
-        proxy=proxy_url or None,
         follow_redirects=True,
     )
 
@@ -507,8 +516,7 @@ async def proxy_remote_video_stream(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    proxy_row = await db.get(AppStateSetting, "proxy_url")
-    proxy_url = str(proxy_row.value or "").strip() if proxy_row else ""
+    proxy_url = await get_cached_proxy_url(db)
 
     try:
         stream_url, upstream_headers = await resolve_remote_video_stream(cleaned, proxy_url=proxy_url)
@@ -523,9 +531,9 @@ async def proxy_remote_video_stream(
     if range_header:
         req_headers["Range"] = range_header
 
-    client = httpx.AsyncClient(
+    client = build_pooled_async_client(
+        proxy_url=proxy_url,
         timeout=httpx.Timeout(15.0, read=60.0),
-        proxy=proxy_url or None,
         follow_redirects=True,
     )
     try:
@@ -567,6 +575,45 @@ async def proxy_remote_video_stream(
     )
 
 
+def _scan_backdrop_candidates(game_specs: list[tuple[int, str, str, str]]) -> list[dict]:
+    """在工作线程中扫描壁纸与游戏截图目录，避免阻塞事件循环。"""
+    candidates: list[dict] = []
+
+    for f in _collect_images(WALLPAPERS_DIR):
+        candidates.append({"path": _display_path(f), "source": "wallpaper", "game_id": None})
+
+    for gid, raw_ss_dir, _hero_bg, _cover in game_specs:
+        ss_folder = _resolve_data_path(raw_ss_dir) if raw_ss_dir else (DATA_DIR / "assets" / str(gid) / "screenshots")
+        for f in _collect_images(ss_folder):
+            candidates.append({"path": _display_path(f), "source": "screenshot", "game_id": gid})
+
+    if not candidates:
+        for gid, _raw_ss_dir, hero_bg, cover in game_specs:
+            for field, raw in (("hero_bg_path", hero_bg), ("cover_path", cover)):
+                if raw and _resolve_data_path(raw).is_file():
+                    candidates.append({"path": raw, "source": field, "game_id": gid})
+                    break
+
+    return candidates
+
+
+def _scan_game_screenshots_dir(folder: Path) -> list[dict]:
+    if not folder.exists() or not folder.is_dir():
+        return []
+
+    files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    items: list[dict] = []
+    for f in files[:120]:
+        try:
+            display_path = f.relative_to(DATA_DIR).as_posix()
+        except ValueError:
+            display_path = str(f)
+        items.append({"name": f.name, "path": display_path, "mtime": f.stat().st_mtime})
+    return items
+
+
 @router.get("/random-backdrop")
 async def random_backdrop(
     exclude_nsfw: bool = Query(True, description="是否排除 NSFW 游戏的图源"),
@@ -575,35 +622,32 @@ async def random_backdrop(
     """
     回廊「记忆漫游」随机背景：
     图池 = data/wallpapers/ 本地壁纸 + 全库游戏截图目录；图池为空时兜底采用 Hero / 封面。
-    返回 480px WebP 缩略图地址以保证重度模糊渲染的性能。
+    使用后台线程扫描磁盘并附带 60 秒内存缓存，避免频繁阻塞事件循环。
     """
-    candidates: list[dict] = []
-
-    for f in _collect_images(WALLPAPERS_DIR):
-        candidates.append({"path": _display_path(f), "source": "wallpaper", "game_id": None})
-
-    stmt = select(Game).options(selectinload(Game.media))
-    games = list((await db.execute(stmt)).scalars().all())
-    eligible = [g for g in games if not (exclude_nsfw and g.is_nsfw)]
-
-    for g in eligible:
-        for f in _collect_images(_screenshot_folder_for(g)):
-            candidates.append({"path": _display_path(f), "source": "screenshot", "game_id": g.id})
-
-    if not candidates:
-        for g in eligible:
-            if not g.media:
-                continue
-            for field in ("hero_bg_path", "cover_path"):
-                raw = (getattr(g.media, field) or "").strip()
-                if raw and _resolve_data_path(raw).is_file():
-                    candidates.append({"path": raw, "source": field, "game_id": g.id})
-                    break
+    now = time.monotonic()
+    cached_entry = _BACKDROP_POOL_CACHE.get(bool(exclude_nsfw))
+    if cached_entry is not None and cached_entry[1] > now:
+        candidates = cached_entry[0]
+    else:
+        stmt = select(Game).options(selectinload(Game.media))
+        games = list((await db.execute(stmt)).scalars().all())
+        eligible = [g for g in games if not (exclude_nsfw and g.is_nsfw)]
+        game_specs: list[tuple[int, str, str, str]] = [
+            (
+                g.id,
+                (g.media.screenshot_dir or "").strip() if g.media else "",
+                (g.media.hero_bg_path or "").strip() if g.media else "",
+                (g.media.cover_path or "").strip() if g.media else "",
+            )
+            for g in eligible
+        ]
+        candidates = await asyncio.to_thread(_scan_backdrop_candidates, game_specs)
+        _BACKDROP_POOL_CACHE[bool(exclude_nsfw)] = (candidates, now + BACKDROP_CACHE_TTL_SEC)
 
     if not candidates:
         return {}
 
-    pick = random.choice(candidates)
+    pick = dict(random.choice(candidates))
     pick["thumb_url"] = (
         f"/api/media/thumb?path={quote(pick['path'], safe='')}&width={BACKDROP_THUMB_WIDTH}"
     )
@@ -628,20 +672,7 @@ async def list_game_screenshots(game_id: int, db: AsyncSession = Depends(get_db)
         # 若未手动绑定本地截图目录，自动回退检查刮削下载的 CG/截图目录
         folder = DATA_DIR / "assets" / str(game_id) / "screenshots"
 
-    if not folder.exists() or not folder.is_dir():
-        return {"game_id": game_id, "items": []}
-
-    files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-
-    items = []
-    for f in files[:120]:
-        try:
-            display_path = f.relative_to(DATA_DIR).as_posix()
-        except ValueError:
-            display_path = str(f)
-        items.append({"name": f.name, "path": display_path, "mtime": f.stat().st_mtime})
-
+    items = await asyncio.to_thread(_scan_game_screenshots_dir, folder)
     return {"game_id": game_id, "items": items}
 
 

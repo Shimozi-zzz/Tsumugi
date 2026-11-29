@@ -10,6 +10,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 
+from backend.core.http_client import build_pooled_async_client
+
 _PURE_DIGITS_RE = re.compile(r"^\d+(?:年)?$")
 _SPLIT_ENTITY_RE = re.compile(r"[,，/、;；]+")
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
@@ -545,12 +547,12 @@ class BaseScraper(ABC):
         if headers:
             default_headers.update(headers)
 
-        return httpx.AsyncClient(
+        return build_pooled_async_client(
+            proxy_url=self.proxy_url,
             headers=default_headers,
             cookies=cookies,
-            timeout=httpx.Timeout(timeout if timeout is not None else self.timeout),
+            timeout=timeout if timeout is not None else self.timeout,
             follow_redirects=True,
-            proxy=self.proxy_url or None,
         )
 
     def supports_direct_id(self, query: str) -> bool:

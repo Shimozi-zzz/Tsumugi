@@ -25,20 +25,22 @@
 ```text
 .
 ├── backend/                  # FastAPI 后端源码
-│   ├── api/                  # REST 路由（games / media / scraper / stats / settings / collections / system）
-│   ├── core/                 # 路径配置（config.py）与跨平台启动适配（os_adapter.py）
-│   ├── db/                   # SQLAlchemy 模型与无损自动迁移（database.py）
-│   ├── scrapers/             # VNDB / Bangumi / Steam / SteamGridDB / TouchGal / Bilibili 刮削与聚合
-│   ├── services/             # 资产下载、WebP 压缩、存档备份、进程计时与后台任务队列
+│   ├── api/                  # REST & SSE 路由（games / media / scraper / stats / settings / collections / library_tools / import_external / system）
+│   ├── core/                 # 路径配置、共享连接池/HTTP2（http_client.py）、LRU+TTL 缓存与环境变量
+│   ├── db/                   # SQLAlchemy 模型、WAL 优化与无损自动迁移（database.py）
+│   ├── scrapers/             # YMGal / Kungal / TouchGal / VNDB / Bangumi / DLsite / Steam / SteamGridDB / IGDB 刮削、聚合与流式检索
+│   ├── services/             # 资产下载、WebP 压缩、存档备份、Playnite/Vnite 导入、进程计时与后台任务队列
 │   └── main.py               # FastAPI 入口、MIME 覆写与前端静态托管
 ├── frontend/                 # Vue 3 + TypeScript 前端工程
 │   ├── public/               # 静态图标等公共资源
-│   └── src/                  # 视图（回廊 / 详情页）、弹窗组件、Pinia Store 与 Bento 拼图算法
+│   ├── src/                  # 视图（回廊 / 详情页）、弹窗组件、Pinia Store、流式合并工具与 Bento 拼图算法
+│   └── tests/                # Node 原生 TypeScript 单元测试（npm test）
+├── tests/                    # Python 后端单元测试（unittest）
 ├── packaging/                # Windows 打包脚本与资源
 │   ├── build_windows.py      # PyInstaller 打包脚本（输出 dist/Tsumugi/）
 │   ├── installer.iss         # Inno Setup 6 安装包脚本（输出 release_assets/Tsumugi-Setup-*.exe）
 │   └── tsumugi.ico           # Windows 多尺寸应用图标
-├── .github/workflows/        # GitHub Actions 自动构建与发布工作流（release.yml）
+├── .github/workflows/        # GitHub Actions CI 检查（ci.yml）与 Windows 发布工作流（release.yml）
 ├── desktop.py                # PyWebView 单进程桌面入口（无边框窗口、托盘/全屏控制桥接）
 ├── docs/                     # 开发文档与截图资源
 └── pyproject.toml            # Python 依赖声明（含可选桌面依赖组 desktop）
@@ -89,6 +91,18 @@ uv run --extra desktop python desktop.py
 | `TSUMUGI_DATA_DIR` | 指定自定义数据目录路径（默认开发态为 `./data`，冻结态为 `Tsumugi.exe` 同级 `data/`） |
 | `TSUMUGI_VERSION` | 覆盖当前上报的应用版本号（默认读取 `backend/core/config.py` 中的 `APP_VERSION`） |
 | `TSUMUGI_GITHUB_REPO` | 覆盖检查更新使用的 GitHub 仓库（格式 `owner/repo`） |
+
+### 4. 运行自动化测试与类型检查
+
+```bash
+# 后端全量测试（unittest）
+uv run python -m unittest discover -s tests -v
+
+# 前端单元测试、TypeScript 类型检查与构建
+cd frontend
+npm test
+npm run build
+```
 
 ---
 

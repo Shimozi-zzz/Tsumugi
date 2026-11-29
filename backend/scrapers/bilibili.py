@@ -6,8 +6,11 @@ import re
 import time
 from typing import Any
 from urllib.parse import quote
+import weakref
 
 import httpx
+
+from backend.core.http_client import build_pooled_async_client
 
 logger = logging.getLogger("tsumugi.scrapers.bilibili")
 
@@ -33,13 +36,22 @@ WBI_CACHE_TTL_SEC = 1800.0  # 30 分钟内存缓存
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WBI_FILTER_RE = re.compile(r"[!'()*]")
 
-_cache_lock = asyncio.Lock()
+_cache_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _wbi_cache: dict[str, Any] = {
     "mixin_key": "",
     "buvid3": "",
     "buvid4": "",
     "expires_at": 0.0,
 }
+
+
+def _get_cache_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _cache_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _cache_locks[loop] = lock
+    return lock
 
 
 def _clean_html_title(raw: Any) -> str:
@@ -277,7 +289,7 @@ async def _ensure_wbi_session(
             cookies["buvid4"] = _wbi_cache["buvid4"]
         return _wbi_cache["mixin_key"], cookies
 
-    async with _cache_lock:
+    async with _get_cache_lock():
         now = time.monotonic()
         if (
             not force_refresh
@@ -334,11 +346,11 @@ async def _do_wbi_search(
     page_size: int,
     proxy: str | None,
 ) -> list[dict[str, Any]]:
-    async with httpx.AsyncClient(
+    async with build_pooled_async_client(
+        proxy_url=proxy or "",
         headers=_build_bili_headers(),
-        timeout=httpx.Timeout(10.0),
+        timeout=10.0,
         follow_redirects=True,
-        proxy=proxy,
     ) as client:
         for attempt in range(2):
             mixin_key, cookies = await _ensure_wbi_session(
