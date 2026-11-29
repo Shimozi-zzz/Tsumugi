@@ -89,9 +89,18 @@ const searchedOnce = ref(false)
 const directMatchInfo = ref<{ source: string; source_id: string } | null>(null)
 const sourceErrors = ref<Record<string, string>>({})
 const brokenCardCovers = ref<Set<string>>(new Set())
+const cardCoverRetryNonce = ref<Record<string, number>>({})
+const cardCoverRetryTimers = new Map<string, number>()
 const searchProgress = reactive({ completed: 0, total: 0 })
 let searchAbortController: AbortController | null = null
 let searchSeq = 0
+
+function clearCardCoverRetryTimers() {
+  for (const timer of cardCoverRetryTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  cardCoverRetryTimers.clear()
+}
 
 // 客户端实时识别粘贴的直查链接/编号，给用户清晰即时反馈
 const detectedDirectHint = computed(() => detectDirectScraperHint(keyword.value))
@@ -628,7 +637,26 @@ function sourceBadgeClass(src?: string): string {
   return 'badge-default'
 }
 
-function markCardCoverBroken(key: string) {
+function resolveCardCoverSrc(item: ScrapedGameItem): string {
+  const key = searchCardKey(item)
+  const nonce = cardCoverRetryNonce.value[key]
+  return assetProxyUrl(item.cover_url, nonce || undefined)
+}
+
+function handleCardCoverError(key: string) {
+  const retried = cardCoverRetryNonce.value[key] || 0
+  if (retried < 1) {
+    if (cardCoverRetryTimers.has(key)) return
+    const timer = window.setTimeout(() => {
+      cardCoverRetryTimers.delete(key)
+      cardCoverRetryNonce.value = {
+        ...cardCoverRetryNonce.value,
+        [key]: retried + 1,
+      }
+    }, 500)
+    cardCoverRetryTimers.set(key, timer)
+    return
+  }
   const next = new Set(brokenCardCovers.value)
   next.add(key)
   brokenCardCovers.value = next
@@ -679,6 +707,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearCardCoverRetryTimers()
   searchAbortController?.abort()
   enrichAbortController?.abort()
   batchAbortController?.abort()
@@ -707,7 +736,9 @@ async function runSearch() {
   previewDraft.value = null
   resetEnrichState()
   searchResults.value = []
+  clearCardCoverRetryTimers()
   brokenCardCovers.value = new Set()
+  cardCoverRetryNonce.value = {}
   directMatchInfo.value = null
   sourceErrors.value = {}
   searchProgress.completed = 0
@@ -1836,10 +1867,10 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
               <div class="cand-cover">
                 <img
                   v-if="item.cover_url && !brokenCardCovers.has(searchCardKey(item))"
-                  :src="assetProxyUrl(item.cover_url)"
+                  :src="resolveCardCoverSrc(item)"
                   alt=""
                   loading="lazy"
-                  @error="markCardCoverBroken(searchCardKey(item))"
+                  @error="handleCardCoverError(searchCardKey(item))"
                 />
                 <span v-else class="cand-no-img">{{ formatSourceLabel(item.source) }}</span>
                 <span class="cand-source" :class="sourceBadgeClass(item.source)">

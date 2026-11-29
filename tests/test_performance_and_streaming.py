@@ -18,6 +18,8 @@ from backend.api import media as media_api
 from backend.api import scraper as scraper_api
 from backend.core import scraper_settings as scraper_settings_mod
 from backend.core.http_client import (
+    DEFAULT_POOL_LIMITS,
+    _ENABLE_HTTP2,
     build_pooled_async_client,
     close_shared_transports,
     get_cached_proxy_url,
@@ -25,6 +27,7 @@ from backend.core.http_client import (
     invalidate_proxy_url_cache,
 )
 from backend.core.scraper_cache import AsyncTTLCache, ByteLRUTTLCache, clear_scraper_caches
+from backend.services.asset_downloader import _build_asset_headers
 from backend.db.database import Base, get_db
 from backend.db.models import AppStateSetting, Game, GameMediaPath, PlayRecord
 from backend.main import app
@@ -984,6 +987,93 @@ class StreamingAndAsyncImportApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sync_res["covers"], stream_covers)
         self.assertEqual(sync_res["merged_external_ids"], done_payload["merged_external_ids"])
         self.assertEqual(sync_res["warnings"], done_payload["warnings"])
+
+    async def test_assets_proxy_retries_transient_error_and_sniffs_octet_stream(self) -> None:
+        self.assertEqual(DEFAULT_POOL_LIMITS.keepalive_expiry, 15.0)
+        self.assertFalse(_ENABLE_HTTP2)
+        headers = _build_asset_headers("https://cdn.ymgal.games/cover.webp")
+        self.assertNotIn("image/avif", headers["Accept"])
+
+        fresh_flags: list[bool] = []
+        attempts_by_path: dict[str, int] = {}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            attempts_by_path[path] = attempts_by_path.get(path, 0) + 1
+            n = attempts_by_path[path]
+
+            if path == "/flaky-reset.webp":
+                if n == 1:
+                    raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "image/webp"},
+                    content=b"RIFF\x20\x00\x00\x00WEBPVP8 ",
+                )
+            if path == "/flaky-502.jpg":
+                if n == 1:
+                    return httpx.Response(502, headers={"content-type": "text/plain"}, content=b"bad gateway")
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "image/jpeg"},
+                    content=b"\xff\xd8\xff\xe0testjpeg",
+                )
+            if path == "/octet-webp.bin":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/octet-stream"},
+                    content=b"RIFF\x20\x00\x00\x00WEBPVP8 ",
+                )
+            if path == "/octet-html.bin":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/octet-stream"},
+                    content=b"<html><body>not an image</body></html>",
+                )
+            return httpx.Response(404)
+
+        mock_transport = httpx.MockTransport(_handler)
+
+        def _build_client_spy(**kwargs):
+            fresh_flags.append(bool(kwargs.get("fresh_connection", False)))
+            return httpx.AsyncClient(transport=mock_transport, follow_redirects=True)
+
+        transport = httpx.ASGITransport(app=app)
+        with patch.object(scraper_api, "build_pooled_async_client", side_effect=_build_client_spy):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. 首跳 RemoteProtocolError 自动以 fresh_connection=True 重试并成功
+                r1 = await client.get(
+                    "/api/scraper/assets/proxy",
+                    params={"url": "https://cdn.ymgal.games/flaky-reset.webp"},
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.headers["content-type"], "image/webp")
+                self.assertEqual(attempts_by_path["/flaky-reset.webp"], 2)
+                self.assertEqual(fresh_flags[-2:], [False, True])
+
+                # 2. 上游 502 自动重试 1 次后恢复
+                r2 = await client.get(
+                    "/api/scraper/assets/proxy",
+                    params={"url": "https://lain.bgm.tv/flaky-502.jpg"},
+                )
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.headers["content-type"], "image/jpeg")
+                self.assertEqual(attempts_by_path["/flaky-502.jpg"], 2)
+
+                # 3. application/octet-stream 魔数识别为合法 WebP 放行
+                r3 = await client.get(
+                    "/api/scraper/assets/proxy",
+                    params={"url": "https://cdn.ymgal.games/octet-webp.bin"},
+                )
+                self.assertEqual(r3.status_code, 200)
+                self.assertEqual(r3.headers["content-type"], "image/webp")
+
+                # 4. application/octet-stream 伪装 HTML 仍严格拦截 400
+                r4 = await client.get(
+                    "/api/scraper/assets/proxy",
+                    params={"url": "https://cdn.ymgal.games/octet-html.bin"},
+                )
+                self.assertEqual(r4.status_code, 400)
 
 
 if __name__ == "__main__":

@@ -205,37 +205,45 @@ class BangumiScraper(BaseScraper):
                 "nsfw": True if self.allow_nsfw else False,
             },
         }
-        try:
-            async with self._build_client(headers=headers) as client:
-                resp = await client.post(
-                    f"{BGM_BASE_URL}/v0/search/subjects",
-                    params={"limit": capped, "offset": 0},
-                    json=payload,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    items = data.get("data") or []
+        for attempt in range(2):
+            try:
+                async with self._build_client(headers=headers, fresh_connection=(attempt > 0)) as client:
+                    resp = await client.post(
+                        f"{BGM_BASE_URL}/v0/search/subjects",
+                        params={"limit": capped, "offset": 0},
+                        json=payload,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        items = data.get("data") or []
+                        return [
+                            self._parse_subject(it, as_detail=False)
+                            for it in items
+                            if isinstance(it, dict)
+                        ]
+
+                    fallback_resp = await client.get(
+                        f"{BGM_BASE_URL}/search/subject/{quote(q)}",
+                        params={"type": 4, "responseGroup": "large", "max_results": capped},
+                    )
+                    fallback_resp.raise_for_status()
+                    fb_data = fallback_resp.json()
+                    fb_list = fb_data.get("list") or []
                     return [
                         self._parse_subject(it, as_detail=False)
-                        for it in items
+                        for it in fb_list
                         if isinstance(it, dict)
                     ]
-
-                fallback_resp = await client.get(
-                    f"{BGM_BASE_URL}/search/subject/{quote(q)}",
-                    params={"type": 4, "responseGroup": "large", "max_results": capped},
-                )
-                fallback_resp.raise_for_status()
-                fb_data = fallback_resp.json()
-                fb_list = fb_data.get("list") or []
-                return [
-                    self._parse_subject(it, as_detail=False)
-                    for it in fb_list
-                    if isinstance(it, dict)
-                ]
-        except Exception as exc:
-            logger.warning("Bangumi search failed for %r: %s", q, exc)
-            return []
+            except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Bangumi search transient failure for %r, retrying fresh: %r", q, exc)
+                    continue
+                logger.warning("Bangumi search failed for %r: %r", q, exc)
+                return []
+            except Exception as exc:
+                logger.warning("Bangumi search failed for %r: %r", q, exc)
+                return []
+        return []
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:
         raw = (source_id or "").strip()

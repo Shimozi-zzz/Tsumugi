@@ -427,30 +427,38 @@ class YMGalScraper(BaseScraper):
             "pageNum": 1,
             "pageSize": capped,
         }
-        try:
-            async with self._build_client() as client:
-                payload = await self._authorized_get(client, YMGAL_SEARCH_URL, params)
-                if not payload:
-                    return []
-                data = payload.get("data")
-                raw_list: list[Any] = []
-                if isinstance(data, dict):
-                    raw_list = data.get("result") or data.get("list") or data.get("records") or []
-                elif isinstance(data, list):
-                    raw_list = data
+        for attempt in range(2):
+            try:
+                async with self._build_client(fresh_connection=(attempt > 0)) as client:
+                    payload = await self._authorized_get(client, YMGAL_SEARCH_URL, params)
+                    if not payload:
+                        return []
+                    data = payload.get("data")
+                    raw_list: list[Any] = []
+                    if isinstance(data, dict):
+                        raw_list = data.get("result") or data.get("list") or data.get("records") or []
+                    elif isinstance(data, list):
+                        raw_list = data
 
-                results: list[ScraperSearchResult] = []
-                for item in raw_list[:capped]:
-                    if not isinstance(item, dict):
-                        continue
-                    parsed = self._parse_search_entry(item)
-                    if not self.allow_nsfw and parsed.is_nsfw:
-                        continue
-                    results.append(parsed)
-                return results
-        except Exception as exc:
-            logger.warning("YMGal search failed for %r: %s", q, exc)
-            return []
+                    results: list[ScraperSearchResult] = []
+                    for item in raw_list[:capped]:
+                        if not isinstance(item, dict):
+                            continue
+                        parsed = self._parse_search_entry(item)
+                        if not self.allow_nsfw and parsed.is_nsfw:
+                            continue
+                        results.append(parsed)
+                    return results
+            except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("YMGal search transient failure for %r, retrying fresh: %r", q, exc)
+                    continue
+                logger.warning("YMGal search failed for %r: %r", q, exc)
+                return []
+            except Exception as exc:
+                logger.warning("YMGal search failed for %r: %r", q, exc)
+                return []
+        return []
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:
         raw_id = (source_id or "").strip()

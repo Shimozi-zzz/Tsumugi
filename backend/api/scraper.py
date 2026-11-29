@@ -1222,12 +1222,29 @@ async def search_single_asset_candidates_stream(
     return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
+def _sniff_image_content_type(head: bytes) -> str:
+    """根据二进制魔数识别常见图片格式，兼容部分 CDN/OSS 返回 application/octet-stream 的合法图片。"""
+    if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(head) >= 3 and head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if len(head) >= 6 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(head) >= 2 and head[:2] == b"BM":
+        return "image/bmp"
+    if len(head) >= 4 and head[:4] == b"\x00\x00\x01\x00":
+        return "image/x-icon"
+    return ""
+
+
 @router.get("/assets/proxy")
 async def proxy_asset_thumbnail(
     url: str = Query(..., min_length=8, description="远程候选图片地址（http/https）"),
     db: AsyncSession = Depends(get_db),
 ):
-    """轻量级图片预览中转代理（走全局代理、校验 SSRF 与体积上限，命中内存 LRU 直接返回）"""
+    """轻量级图片预览中转代理（走全局代理、校验 SSRF 与体积上限，支持瞬断自动短连接重试与内存 LRU 缓存）"""
     try:
         cleaned = validate_proxy_target_url(url)
     except ValueError as exc:
@@ -1246,62 +1263,136 @@ async def proxy_asset_thumbnail(
             },
         )
 
-    client = build_pooled_async_client(
-        proxy_url=proxy_url,
-        timeout=httpx.Timeout(12.0, read=25.0),
-        follow_redirects=True,
-    )
+    pre_read_limit = min(proxy_image_cache.max_entry_bytes, MAX_PROXY_IMAGE_BYTES)
+    last_error_detail = ""
+    client: httpx.AsyncClient | None = None
     upstream_resp: httpx.Response | None = None
-    try:
-        req = client.build_request("GET", cleaned, headers=_build_asset_headers(cleaned))
-        upstream_resp = await client.send(req, stream=True)
+    ait = None
+    buf = bytearray()
+    total_read = 0
+    overflow_cache = False
+    content_type = ""
 
-        final_url = str(getattr(upstream_resp, "url", None) or cleaned)
-        try:
-            validate_proxy_target_url(final_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        if upstream_resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"上游图片暂不可访问 ({upstream_resp.status_code})")
-
-        content_type = (upstream_resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-        if not content_type.startswith("image/"):
-            raise HTTPException(status_code=400, detail=f"上游响应并非图片类型 ({content_type or 'unknown'})")
-
-        cl_raw = (upstream_resp.headers.get("content-length") or "").strip()
-        if cl_raw.isdigit() and int(cl_raw) > MAX_PROXY_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail="远程图片体积超过上限")
-
-        pre_read_limit = min(proxy_image_cache.max_entry_bytes, MAX_PROXY_IMAGE_BYTES)
+    for attempt in range(2):
+        client = build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=httpx.Timeout(12.0, read=25.0),
+            follow_redirects=True,
+            fresh_connection=(attempt > 0),
+        )
+        upstream_resp = None
         buf = bytearray()
         total_read = 0
         overflow_cache = False
-        ait = upstream_resp.aiter_bytes(chunk_size=32768)
+        ait = None
+        try:
+            req = client.build_request("GET", cleaned, headers=_build_asset_headers(cleaned))
+            upstream_resp = await client.send(req, stream=True)
 
-        while True:
+            final_url = str(getattr(upstream_resp, "url", None) or cleaned)
             try:
-                chunk = await anext(ait)
-            except StopAsyncIteration:
-                break
-            total_read += len(chunk)
-            if total_read > MAX_PROXY_IMAGE_BYTES:
-                raise HTTPException(status_code=413, detail="远程图片体积超过上限")
-            buf.extend(chunk)
-            if total_read > pre_read_limit:
-                overflow_cache = True
-                break
-    except HTTPException:
-        if upstream_resp is not None:
-            await upstream_resp.aclose()
-        await client.aclose()
-        raise
-    except Exception as exc:
-        if upstream_resp is not None:
-            await upstream_resp.aclose()
-        await client.aclose()
-        raise HTTPException(status_code=502, detail=f"图片代理请求失败: {exc}")
+                validate_proxy_target_url(final_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
 
+            if upstream_resp.status_code >= 500:
+                status_code = upstream_resp.status_code
+                logger.warning(
+                    "Asset proxy upstream %s (attempt=%d) for %s",
+                    status_code,
+                    attempt + 1,
+                    cleaned,
+                )
+                await upstream_resp.aclose()
+                await client.aclose()
+                upstream_resp = None
+                client = None
+                last_error_detail = f"上游图片暂不可访问 ({status_code})"
+                if attempt == 0:
+                    continue
+                raise HTTPException(status_code=502, detail=last_error_detail)
+
+            if upstream_resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"上游图片暂不可访问 ({upstream_resp.status_code})")
+
+            raw_ct = (upstream_resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            need_sniff = False
+            if raw_ct.startswith("image/"):
+                content_type = raw_ct
+            elif raw_ct in ("", "application/octet-stream", "binary/octet-stream"):
+                need_sniff = True
+                content_type = ""
+            else:
+                raise HTTPException(status_code=400, detail=f"上游响应并非图片类型 ({raw_ct or 'unknown'})")
+
+            cl_raw = (upstream_resp.headers.get("content-length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > MAX_PROXY_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="远程图片体积超过上限")
+
+            ait = upstream_resp.aiter_bytes(chunk_size=32768)
+            while True:
+                try:
+                    chunk = await anext(ait)
+                except StopAsyncIteration:
+                    break
+                total_read += len(chunk)
+                if total_read > MAX_PROXY_IMAGE_BYTES:
+                    raise HTTPException(status_code=413, detail="远程图片体积超过上限")
+                buf.extend(chunk)
+                if need_sniff and len(buf) >= 12:
+                    sniffed = _sniff_image_content_type(bytes(buf[:32]))
+                    if not sniffed:
+                        raise HTTPException(status_code=400, detail=f"上游响应并非图片类型 ({raw_ct or 'unknown'})")
+                    content_type = sniffed
+                    need_sniff = False
+                if total_read > pre_read_limit:
+                    overflow_cache = True
+                    break
+
+            if need_sniff:
+                sniffed = _sniff_image_content_type(bytes(buf[:32]))
+                if not sniffed:
+                    raise HTTPException(status_code=400, detail=f"上游响应并非图片类型 ({raw_ct or 'unknown'})")
+                content_type = sniffed
+
+            break
+        except HTTPException:
+            if upstream_resp is not None:
+                await upstream_resp.aclose()
+            if client is not None:
+                await client.aclose()
+            raise
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            logger.warning(
+                "Asset proxy transient failure (attempt=%d) for %s: %r",
+                attempt + 1,
+                cleaned,
+                exc,
+            )
+            if upstream_resp is not None:
+                await upstream_resp.aclose()
+            if client is not None:
+                await client.aclose()
+            upstream_resp = None
+            client = None
+            last_error_detail = f"图片代理请求失败: {type(exc).__name__}"
+            if attempt == 0:
+                continue
+            raise HTTPException(status_code=502, detail=last_error_detail)
+        except Exception as exc:
+            logger.warning(
+                "Asset proxy unexpected error (attempt=%d) for %s: %r",
+                attempt + 1,
+                cleaned,
+                exc,
+            )
+            if upstream_resp is not None:
+                await upstream_resp.aclose()
+            if client is not None:
+                await client.aclose()
+            raise HTTPException(status_code=502, detail=f"图片代理请求失败: {exc or type(exc).__name__}")
+
+    assert upstream_resp is not None and client is not None
     if not overflow_cache:
         await upstream_resp.aclose()
         await client.aclose()
@@ -1316,22 +1407,25 @@ async def proxy_asset_thumbnail(
             },
         )
 
-    assert upstream_resp is not None
     head_bytes = bytes(buf)
     initial_total = total_read
+    stream_resp = upstream_resp
+    stream_client = client
+    stream_ait = ait
 
     async def _iter_chunks():
         nonlocal_total = initial_total
         try:
             yield head_bytes
-            async for chunk in ait:
+            assert stream_ait is not None
+            async for chunk in stream_ait:
                 nonlocal_total += len(chunk)
                 if nonlocal_total > MAX_PROXY_IMAGE_BYTES:
                     break
                 yield chunk
         finally:
-            await upstream_resp.aclose()
-            await client.aclose()
+            await stream_resp.aclose()
+            await stream_client.aclose()
 
     return StreamingResponse(
         _iter_chunks(),

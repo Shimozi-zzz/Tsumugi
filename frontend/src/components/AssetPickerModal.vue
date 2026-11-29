@@ -4,7 +4,7 @@ import { assetProxyUrl, assetUrl, scraperApi } from '@/api/client'
 import { useLibraryStore } from '@/stores/library'
 import { useTaskStore } from '@/stores/tasks'
 import type { AssetCandidate, Game, MediaSaveMode, PickerAssetType } from '@/types'
-import { mergeAssetItems } from '@/utils/scraperStreamHelpers'
+import { buildPreviewFallbackChain, mergeAssetItems } from '@/utils/scraperStreamHelpers'
 
 const props = defineProps<{
   game: Game
@@ -90,12 +90,23 @@ const items = ref<AssetCandidate[]>([])
 const warnings = ref<string[]>([])
 const sgdbConfigured = ref(Boolean(store.settings.api_keys?.steamgriddb))
 const applyingId = ref('')
-const brokenIds = ref<Set<string>>(new Set())
+const brokenKeys = ref<Set<string>>(new Set())
+const previewStage = ref<Record<string, number>>({})
+const previewRetrying = ref<Set<string>>(new Set())
+const manualRetryNonce = ref<Record<string, number>>({})
 const loadedDims = ref<Record<string, { width: number; height: number }>>({})
 const streamProgress = reactive({ completed: 0, total: 0 })
 
 let searchSeq = 0
 let searchAbortController: AbortController | null = null
+const previewRetryTimers = new Map<string, number>()
+
+function clearPreviewRetryTimers() {
+  for (const timer of previewRetryTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  previewRetryTimers.clear()
+}
 
 const LOCAL_COVER_URL = 'local://cover'
 
@@ -136,11 +147,33 @@ const visibleWarnings = computed(() =>
   warnings.value.filter((msg) => !msg.includes('SteamGridDB')),
 )
 
+function previewStateKey(item: AssetCandidate): string {
+  return `${item.id}::${item.thumb_url || ''}::${item.url || ''}`
+}
+
+function getPreviewFallbackSteps(item: AssetCandidate) {
+  if (isPvMode.value) {
+    return buildPreviewFallbackChain(item.thumb_url, '')
+  }
+  return buildPreviewFallbackChain(item.thumb_url, item.url)
+}
+
+function isPreviewBroken(item: AssetCandidate): boolean {
+  return brokenKeys.value.has(previewStateKey(item))
+}
+
 function resolvePreviewSrc(item: AssetCandidate): string {
   if (item.url === LOCAL_COVER_URL) {
     return item.thumb_url
   }
-  return assetProxyUrl(item.thumb_url || item.url)
+  const steps = getPreviewFallbackSteps(item)
+  if (steps.length === 0) return ''
+  const key = previewStateKey(item)
+  const stage = previewStage.value[key] || 0
+  const step = steps[Math.min(stage, steps.length - 1)]
+  const manual = manualRetryNonce.value[key] || 0
+  const nonce = manual > 0 ? `m${manual}_${stage}` : step.retryNonce
+  return assetProxyUrl(step.rawUrl, nonce)
 }
 
 function openSgdbSettings() {
@@ -149,10 +182,71 @@ function openSgdbSettings() {
   store.openSettings('sources', 'steamgriddb')
 }
 
-function markBroken(id: string) {
-  const next = new Set(brokenIds.value)
-  next.add(id)
-  brokenIds.value = next
+function handlePreviewError(item: AssetCandidate) {
+  const key = previewStateKey(item)
+  if (item.url === LOCAL_COVER_URL) {
+    const next = new Set(brokenKeys.value)
+    next.add(key)
+    brokenKeys.value = next
+    return
+  }
+  const steps = getPreviewFallbackSteps(item)
+  const currentStage = previewStage.value[key] || 0
+  const nextStage = currentStage + 1
+  if (nextStage >= steps.length) {
+    const nextBroken = new Set(brokenKeys.value)
+    nextBroken.add(key)
+    brokenKeys.value = nextBroken
+    return
+  }
+  const nextStep = steps[nextStage]
+  if (nextStep.delayed) {
+    if (previewRetrying.value.has(key)) return
+    const nextRetrying = new Set(previewRetrying.value)
+    nextRetrying.add(key)
+    previewRetrying.value = nextRetrying
+    const timer = window.setTimeout(() => {
+      previewRetryTimers.delete(key)
+      const cleared = new Set(previewRetrying.value)
+      cleared.delete(key)
+      previewRetrying.value = cleared
+      previewStage.value = {
+        ...previewStage.value,
+        [key]: nextStage,
+      }
+    }, 500)
+    previewRetryTimers.set(key, timer)
+  } else {
+    previewStage.value = {
+      ...previewStage.value,
+      [key]: nextStage,
+    }
+  }
+}
+
+function retryPreview(item: AssetCandidate) {
+  const key = previewStateKey(item)
+  const pending = previewRetryTimers.get(key)
+  if (pending != null) {
+    window.clearTimeout(pending)
+    previewRetryTimers.delete(key)
+  }
+  const nextBroken = new Set(brokenKeys.value)
+  nextBroken.delete(key)
+  brokenKeys.value = nextBroken
+
+  const nextRetrying = new Set(previewRetrying.value)
+  nextRetrying.delete(key)
+  previewRetrying.value = nextRetrying
+
+  previewStage.value = {
+    ...previewStage.value,
+    [key]: 0,
+  }
+  manualRetryNonce.value = {
+    ...manualRetryNonce.value,
+    [key]: (manualRetryNonce.value[key] || 0) + 1,
+  }
 }
 
 function handleImageLoad(id: string, ev: Event) {
@@ -184,12 +278,16 @@ async function runSearch() {
   searchAbortController = controller
 
   const seq = ++searchSeq
+  clearPreviewRetryTimers()
   loading.value = true
   searchedOnce.value = true
   items.value = []
   warnings.value = []
   steamEmpty.value = false
-  brokenIds.value = new Set()
+  brokenKeys.value = new Set()
+  previewStage.value = {}
+  previewRetrying.value = new Set()
+  manualRetryNonce.value = {}
   loadedDims.value = {}
   streamProgress.completed = 0
   streamProgress.total = 0
@@ -403,6 +501,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearPreviewRetryTimers()
   searchAbortController?.abort()
   window.removeEventListener('keydown', handleKeydown, true)
 })
@@ -544,11 +643,11 @@ onBeforeUnmount(() => {
           >
             <div class="pv-thumb">
               <img
-                v-if="item.thumb_url && !brokenIds.has(item.id)"
-                :src="assetProxyUrl(item.thumb_url)"
+                v-if="item.thumb_url && !isPreviewBroken(item)"
+                :src="resolvePreviewSrc(item)"
                 alt=""
                 loading="lazy"
-                @error="markBroken(item.id)"
+                @error="handlePreviewError(item)"
               />
               <div v-else class="thumb-fallback">
                 <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -605,14 +704,26 @@ onBeforeUnmount(() => {
             @click="applyCandidate(item)"
           >
             <img
-              v-if="!brokenIds.has(item.id)"
+              v-if="!isPreviewBroken(item)"
               :src="resolvePreviewSrc(item)"
               :alt="item.title"
               loading="lazy"
               @load="handleImageLoad(item.id, $event)"
-              @error="markBroken(item.id)"
+              @error="handlePreviewError(item)"
             />
-            <div v-else class="thumb-fallback">预览加载失败</div>
+            <div v-else class="thumb-fallback thumb-fallback-broken">
+              <span>预览加载失败</span>
+              <span
+                role="button"
+                tabindex="0"
+                class="retry-preview-pill"
+                @click.stop.prevent="retryPreview(item)"
+                @keydown.enter.stop.prevent="retryPreview(item)"
+                @keydown.space.stop.prevent="retryPreview(item)"
+              >
+                点击重试
+              </span>
+            </div>
 
             <span
               class="badge-source"
@@ -626,7 +737,11 @@ onBeforeUnmount(() => {
               {{ formatDims(item) }}
             </span>
 
-            <div class="hover-overlay" :class="{ visible: applyingId === item.id }">
+            <div
+              v-if="!isPreviewBroken(item) || applyingId === item.id"
+              class="hover-overlay"
+              :class="{ visible: applyingId === item.id }"
+            >
               <span class="apply-pill">
                 {{ applyingId === item.id ? '正在应用…' : '应用此图' }}
               </span>
@@ -1123,10 +1238,29 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 8px;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.retry-preview-pill {
+  position: relative;
+  z-index: 4;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-out-expo);
+}
+
+.retry-preview-pill:hover {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 /* 骨架屏 */

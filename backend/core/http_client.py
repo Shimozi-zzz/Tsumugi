@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import os
 import time
 from typing import Any
 import weakref
@@ -15,11 +16,12 @@ from backend.db.models import AppStateSetting
 logger = logging.getLogger("tsumugi.core.http_client")
 
 _HAS_H2 = importlib.util.find_spec("h2") is not None
+_ENABLE_HTTP2 = _HAS_H2 and os.getenv("TSUMUGI_ENABLE_HTTP2", "").strip().lower() in ("1", "true", "yes")
 
 DEFAULT_POOL_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=30,
-    keepalive_expiry=60.0,
+    keepalive_expiry=15.0,
 )
 
 PROXY_URL_CACHE_TTL_SEC = 30.0
@@ -75,7 +77,8 @@ def get_shared_transport(proxy_url: str = "") -> _PooledAsyncHTTPTransport | Non
     transport = _PooledAsyncHTTPTransport(
         proxy=norm_proxy or None,
         limits=DEFAULT_POOL_LIMITS,
-        http2=_HAS_H2,
+        http2=_ENABLE_HTTP2,
+        retries=1,
     )
     _TRANSPORTS[key] = (weakref.ref(loop), transport)
     return transport
@@ -88,13 +91,23 @@ def build_pooled_async_client(
     cookies: dict[str, str] | None = None,
     timeout: float | httpx.Timeout = 8.0,
     follow_redirects: bool = True,
+    fresh_connection: bool = False,
 ) -> httpx.AsyncClient:
     """
-    构造复用底层共享连接池的 httpx.AsyncClient。
+    构造复用底层共享连接池的 httpx.AsyncClient；当 fresh_connection=True 时构造独立 HTTP/1.1 短连接客户端用于瞬断重试。
     每次调用仍保留独立的 client.headers / cookies / timeout，兼容单测中对 httpx.AsyncClient.get/post 的 mock 校验。
     """
     norm_proxy = (proxy_url or "").strip()
     timeout_obj = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
+    if fresh_connection:
+        return httpx.AsyncClient(
+            headers=headers,
+            cookies=cookies,
+            timeout=timeout_obj,
+            follow_redirects=follow_redirects,
+            proxy=norm_proxy or None,
+            http2=False,
+        )
     transport = get_shared_transport(norm_proxy)
     if transport is not None:
         return httpx.AsyncClient(
@@ -110,6 +123,7 @@ def build_pooled_async_client(
         timeout=timeout_obj,
         follow_redirects=follow_redirects,
         proxy=norm_proxy or None,
+        http2=False,
     )
 
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildPreviewFallbackChain,
   consumeSseBlocks,
   coverOrientationRank,
   detectDirectScraperHint,
@@ -197,4 +198,23 @@ test('consumeSseBlocks and parseSseBlock handle chunking, CRLF, comments, and mu
   assert.deepEqual(parseSseBlock(blocks[0]), { event: 'meta', data: { total: 2 } })
   assert.deepEqual(parseSseBlock(blocks[1]), { event: 'chunk', data: { phase: 'scraping' } })
   assert.equal(parseSseBlock('event: chunk\ndata: {not json'), null)
+})
+
+test('buildPreviewFallbackChain constructs alt-URL fallback and delayed retry steps cleanly', () => {
+  assert.deepEqual(buildPreviewFallbackChain('', ''), [])
+  assert.deepEqual(
+    buildPreviewFallbackChain('https://cdn.ymgal.games/a.webp', 'https://cdn.ymgal.games/a.webp'),
+    [
+      { rawUrl: 'https://cdn.ymgal.games/a.webp' },
+      { rawUrl: 'https://cdn.ymgal.games/a.webp', retryNonce: 1, delayed: true },
+    ],
+  )
+  assert.deepEqual(
+    buildPreviewFallbackChain('https://t.vndb.org/cv.t/1.jpg', 'https://t.vndb.org/cv/1.jpg'),
+    [
+      { rawUrl: 'https://t.vndb.org/cv.t/1.jpg' },
+      { rawUrl: 'https://t.vndb.org/cv/1.jpg' },
+      { rawUrl: 'https://t.vndb.org/cv.t/1.jpg', retryNonce: 1, delayed: true },
+    ],
+  )
 })

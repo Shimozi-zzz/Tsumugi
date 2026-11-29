@@ -270,8 +270,9 @@ export function musicPreviewUrl(url: string): string {
   return `/api/scraper/music/preview?url=${encodeURIComponent(url)}`
 }
 
-export function assetProxyUrl(url: string): string {
-  return `/api/scraper/assets/proxy?url=${encodeURIComponent(url)}`
+export function assetProxyUrl(url: string, retryNonce?: number | string): string {
+  const base = `/api/scraper/assets/proxy?url=${encodeURIComponent(url)}`
+  return retryNonce ? `${base}&_r=${encodeURIComponent(String(retryNonce))}` : base
 }
 
 export function isDesktopBridgeAvailable(): boolean {

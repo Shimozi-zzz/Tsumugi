@@ -534,6 +534,7 @@ class BaseScraper(ABC):
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
         cookies: dict[str, str] | None = None,
+        fresh_connection: bool = False,
     ) -> httpx.AsyncClient:
         """构造统一配置的异步 HTTP 客户端，自动注入代理、超时与请求头"""
         default_headers = {
@@ -553,6 +554,7 @@ class BaseScraper(ABC):
             cookies=cookies,
             timeout=timeout if timeout is not None else self.timeout,
             follow_redirects=True,
+            fresh_connection=fresh_connection,
         )
 
     def supports_direct_id(self, query: str) -> bool:

@@ -139,6 +139,35 @@ export function mergeAssetItems(
   return [...heroList, ...coverList]
 }
 
+export interface PreviewFallbackStep {
+  rawUrl: string
+  retryNonce?: number
+  delayed?: boolean
+}
+
+/**
+ * 构造远程候选预览图的渐进回退链：
+ * 1. 首选 thumbUrl（或 fullUrl）；
+ * 2. 若 fullUrl 与 thumbUrl 不同，立即可回退至 fullUrl；
+ * 3. 若均失败，则对首选 URL 追加防缓存标记做 1 次延迟重试以穿透瞬时 502/网络抖动。
+ */
+export function buildPreviewFallbackChain(
+  thumbUrl?: string | null,
+  fullUrl?: string | null,
+): PreviewFallbackStep[] {
+  const primary = (thumbUrl || '').trim()
+  const secondary = (fullUrl || '').trim()
+  const first = primary || secondary
+  if (!first) return []
+
+  const steps: PreviewFallbackStep[] = [{ rawUrl: first }]
+  if (primary && secondary && primary !== secondary) {
+    steps.push({ rawUrl: secondary })
+  }
+  steps.push({ rawUrl: first, retryNonce: 1, delayed: true })
+  return steps
+}
+
 export function consumeSseBlocks(buffer: string): { blocks: string[]; rest: string } {
   const normalized = buffer.replace(/\r\n/g, '\n')
   const blocks: string[] = []
