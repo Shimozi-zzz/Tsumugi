@@ -8,6 +8,7 @@ import logging
 import re
 from typing import Any
 
+from backend.core.http_client import get_effective_proxy_fingerprint
 from backend.core.scraper_cache import detail_cache, search_cache
 
 from backend.core.scraper_settings import (
@@ -26,6 +27,7 @@ from backend.scrapers.base import (
     ScraperSearchResult,
     canonicalize_source_name,
     extract_year,
+    format_scraper_error_zh,
     normalize_external_ids,
     normalize_search_text,
 )
@@ -418,9 +420,10 @@ class ScraperManager:
                 timeout=self.per_source_timeout,
             )
 
+        proxy_fp = get_effective_proxy_fingerprint(self.proxy_url)
         cache_key = (
             f"search:{src_id}:{query}:{limit}:{int(self.allow_nsfw)}:"
-            f"{self.proxy_url}:{self._cred_fingerprint(src_id)}"
+            f"{proxy_fp}:{self._cred_fingerprint(src_id)}"
         )
 
         async def _do_fetch() -> list[ScraperSearchResult]:
@@ -450,9 +453,10 @@ class ScraperManager:
                 timeout=self.per_source_timeout,
             )
 
+        proxy_fp = get_effective_proxy_fingerprint(self.proxy_url)
         cache_key = (
             f"detail:{canon}:{source_id}:{int(self.allow_nsfw)}:"
-            f"{self.proxy_url}:{self._cred_fingerprint(canon)}"
+            f"{proxy_fp}:{self._cred_fingerprint(canon)}"
         )
 
         async def _do_fetch() -> ScraperGameDetail | None:
@@ -470,7 +474,8 @@ class ScraperManager:
 
     def _build_default_registry(self) -> dict[str, BaseScraper]:
         s = self.settings
-        t = self.per_source_timeout
+        # 单次 HTTP 超时略低于外层 wait_for 上限，让真实连接/代理异常能被格式化后清晰上报
+        t = max(2.0, self.per_source_timeout - 0.5)
         return {
             "ymgal": YMGalScraper(
                 proxy_url=self.proxy_url,
@@ -738,8 +743,9 @@ class ScraperManager:
                 source_errors[sid] = f"请求超时 (>{self.per_source_timeout:.0f}s)"
                 continue
             if isinstance(outcome, Exception):
+                err_text = format_scraper_error_zh(outcome)
                 logger.warning("Scraper %s failed for %r: %s", sid, q, outcome)
-                source_errors[sid] = str(outcome)
+                source_errors[sid] = err_text
                 continue
             _src, batch = outcome
             if sid == "touchgal" and not batch and not self.scrapers["touchgal"].is_configured():
@@ -907,8 +913,9 @@ class ScraperManager:
                 logger.warning("Scraper %s timed out after %.1fs for %r", src_id, self.per_source_timeout, q)
                 return src_id, [], f"请求超时 (>{self.per_source_timeout:.0f}s)"
             except Exception as exc:
+                err_text = format_scraper_error_zh(exc)
                 logger.warning("Scraper %s failed for %r: %s", src_id, q, exc)
-                return src_id, [], str(exc)
+                return src_id, [], err_text
 
         tasks = [asyncio.create_task(_run_source_safe(sid)) for sid in target_sources]
         completed_count = 0
@@ -1060,7 +1067,11 @@ class ScraperManager:
 
             best_cand: ScraperSearchResult | None = None
             for qt in dict.fromkeys(t for t in query_terms if t):
-                cands = await self._search_single(sid, qt, limit=5)
+                try:
+                    cands = await self._search_single(sid, qt, limit=5)
+                except Exception as exc:
+                    logger.debug("Enrich search %s (%r) failed: %s", sid, qt, exc)
+                    continue
                 for c in cands:
                     if not query_requests_derivative(qt) and is_derivative_title(c.title):
                         continue

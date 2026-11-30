@@ -88,6 +88,7 @@ const searchResults = ref<ScrapedGameItem[]>([])
 const searchedOnce = ref(false)
 const directMatchInfo = ref<{ source: string; source_id: string } | null>(null)
 const sourceErrors = ref<Record<string, string>>({})
+const searchTargetCount = ref(0)
 const brokenCardCovers = ref<Set<string>>(new Set())
 const cardCoverRetryNonce = ref<Record<string, number>>({})
 const cardCoverRetryTimers = new Map<string, number>()
@@ -741,6 +742,7 @@ async function runSearch() {
   cardCoverRetryNonce.value = {}
   directMatchInfo.value = null
   sourceErrors.value = {}
+  searchTargetCount.value = 0
   searchProgress.completed = 0
   searchProgress.total = 0
 
@@ -764,6 +766,7 @@ async function runSearch() {
           if (meta.available_sources && meta.available_sources.length > 0) {
             availableSources.value = meta.available_sources
           }
+          searchTargetCount.value = meta.sources?.length || meta.total_count || 0
           searchProgress.total = meta.total_count || 0
           searchProgress.completed = 0
         },
@@ -804,6 +807,7 @@ async function runSearch() {
       searchResults.value = res.items || []
       directMatchInfo.value = res.direct_match || null
       sourceErrors.value = res.source_errors || {}
+      searchTargetCount.value = res.sources?.length || 0
       sgdbConfigured.value = Boolean(res.sgdb_configured)
       if (res.igdb_configured != null) {
         igdbConfigured.value = Boolean(res.igdb_configured)
@@ -828,6 +832,24 @@ const sourceErrorSummary = computed(() => {
   const entries = Object.entries(sourceErrors.value || {})
   if (entries.length === 0) return ''
   return entries.map(([src, msg]) => `${formatSourceLabel(src)}（${msg}）`).join('、')
+})
+
+const sourceErrorBannerText = computed(() => {
+  const summary = sourceErrorSummary.value
+  if (!summary) return ''
+  const errCount = Object.keys(sourceErrors.value || {}).length
+  if (
+    !searching.value &&
+    searchResults.value.length === 0 &&
+    searchTargetCount.value > 0 &&
+    errCount >= searchTargetCount.value
+  ) {
+    return `数据源均暂未响应：${summary}（请检查网络、系统代理或前往「设置 → 网络与启动」配置代理）`
+  }
+  if (!searching.value && searchResults.value.length === 0) {
+    return `部分源暂未响应：${summary}（其余数据源暂无匹配结果）`
+  }
+  return `部分源暂未响应：${summary}（其余数据源已正常返回）`
 })
 
 function buildDraftFromItem(item: ScrapedGameItem) {
@@ -1263,9 +1285,9 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
             </span>
           </div>
 
-          <!-- 非阻塞部分源异常提示 -->
-          <div v-if="sourceErrorSummary && !previewDraft && !loadingDetail" class="partial-error-bar">
-            部分源暂未响应：{{ sourceErrorSummary }}（其余数据源已正常返回）
+          <!-- 非阻塞部分/全部源异常提示 -->
+          <div v-if="sourceErrorBannerText && !previewDraft && !loadingDetail" class="partial-error-bar">
+            {{ sourceErrorBannerText }}
           </div>
 
           <!-- 加载详情状态 -->

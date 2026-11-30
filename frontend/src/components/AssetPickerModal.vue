@@ -88,6 +88,7 @@ const searchedOnce = ref(false)
 const steamEmpty = ref(false)
 const items = ref<AssetCandidate[]>([])
 const warnings = ref<string[]>([])
+const sourceErrors = ref<Record<string, string>>({})
 const sgdbConfigured = ref(Boolean(store.settings.api_keys?.steamgriddb))
 const applyingId = ref('')
 const brokenKeys = ref<Set<string>>(new Set())
@@ -146,6 +147,26 @@ const displayItems = computed<AssetCandidate[]>(() => {
 const visibleWarnings = computed(() =>
   warnings.value.filter((msg) => !msg.includes('SteamGridDB')),
 )
+
+const ASSET_SOURCE_LABELS: Record<string, string> = {
+  steamgriddb: 'SteamGridDB',
+  ymgal: 'YMGal',
+  kungal: 'Kungal',
+  touchgal: 'TouchGal',
+  vndb: 'VNDB',
+  bangumi: 'Bangumi',
+  dlsite: 'DLsite',
+  steam: 'Steam',
+  igdb: 'IGDB',
+}
+
+const sourceErrorSummary = computed(() => {
+  const entries = Object.entries(sourceErrors.value || {})
+  if (entries.length === 0) return ''
+  return entries
+    .map(([src, msg]) => `${ASSET_SOURCE_LABELS[src.toLowerCase()] || src.toUpperCase()}（${msg}）`)
+    .join('、')
+})
 
 function previewStateKey(item: AssetCandidate): string {
   return `${item.id}::${item.thumb_url || ''}::${item.url || ''}`
@@ -283,6 +304,7 @@ async function runSearch() {
   searchedOnce.value = true
   items.value = []
   warnings.value = []
+  sourceErrors.value = {}
   steamEmpty.value = false
   brokenKeys.value = new Set()
   previewStage.value = {}
@@ -327,6 +349,16 @@ async function runSearch() {
             }
             warnings.value = mergedWarns
           }
+          if (chunk.new_items && chunk.new_items.length > 0 && sourceErrors.value[chunk.source]) {
+            const nextErrors = { ...sourceErrors.value }
+            delete nextErrors[chunk.source]
+            sourceErrors.value = nextErrors
+          } else if (chunk.error) {
+            sourceErrors.value = {
+              ...sourceErrors.value,
+              [chunk.source]: chunk.error,
+            }
+          }
           if (chunk.steam_empty !== undefined) {
             steamEmpty.value = Boolean(chunk.steam_empty)
           }
@@ -337,6 +369,9 @@ async function runSearch() {
           if (seq !== searchSeq) return
           if (done.warnings && done.warnings.length > 0) {
             warnings.value = done.warnings
+          }
+          if (done.source_errors) {
+            sourceErrors.value = done.source_errors
           }
           if (done.steam_empty !== undefined) {
             steamEmpty.value = Boolean(done.steam_empty)
@@ -356,12 +391,14 @@ async function runSearch() {
       items.value = res.items || []
       steamEmpty.value = Boolean(res.steam_empty)
       warnings.value = res.warnings || []
+      sourceErrors.value = res.source_errors || {}
       sgdbConfigured.value = Boolean(res.sgdb_configured)
     } catch (fallbackErr) {
       if (seq !== searchSeq) return
       items.value = []
       steamEmpty.value = false
       warnings.value = []
+      sourceErrors.value = {}
       store.notify(fallbackErr instanceof Error ? fallbackErr.message : '在线检索失败', 'warning')
     }
   } finally {
@@ -601,6 +638,9 @@ onBeforeUnmount(() => {
         <div v-if="visibleWarnings.length > 0 && items.length > 0" class="inline-warning">
           {{ visibleWarnings[0] }}
         </div>
+        <div v-else-if="sourceErrorSummary && items.length > 0" class="inline-warning">
+          部分图源暂未响应：{{ sourceErrorSummary }}
+        </div>
         <div
           v-if="isPvMode && steamEmpty && !loading && (selectedSource === 'auto' || selectedSource === 'steam')"
           class="inline-warning steam-empty-tip"
@@ -763,6 +803,10 @@ onBeforeUnmount(() => {
           </template>
           <template v-else-if="visibleWarnings.length > 0">
             <p class="empty-primary">{{ visibleWarnings[0] }}</p>
+          </template>
+          <template v-else-if="sourceErrorSummary && searchedOnce">
+            <p class="empty-primary">图源请求异常，暂未获取到图片</p>
+            <p class="empty-sub">{{ sourceErrorSummary }}（请检查网络、系统代理或应用内代理设置）</p>
           </template>
           <template v-else-if="searchedOnce">
             <p class="empty-primary">未找到匹配结果</p>

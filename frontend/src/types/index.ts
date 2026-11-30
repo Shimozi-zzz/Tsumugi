@@ -426,6 +426,7 @@ export interface AssetSearchStreamChunk {
   new_items: AssetCandidate[]
   updated_items: AssetCandidate[]
   warnings: string[]
+  error?: string
   steam_empty?: boolean
   completed_count: number
   total_count: number
@@ -434,6 +435,7 @@ export interface AssetSearchStreamChunk {
 export interface AssetSearchStreamDone {
   count: number
   warnings: string[]
+  source_errors?: Record<string, string>
   steam_empty?: boolean
   completed_count: number
   total_count: number
@@ -646,6 +648,7 @@ export interface AssetSearchResponse {
   sgdb_configured: boolean
   steam_empty?: boolean
   warnings: string[]
+  source_errors?: Record<string, string>
   items: AssetCandidate[]
 }
 

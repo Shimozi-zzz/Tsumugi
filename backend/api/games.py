@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
 
-import httpx
+from backend.core.http_client import build_pooled_async_client
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import delete, func, or_, select
@@ -895,11 +895,11 @@ async def sync_game_status_to_bangumi(
     url = f"{BGM_BASE_URL}/v0/users/-/collections/{resolved_bgm_id}"
 
     try:
-        async with httpx.AsyncClient(
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
             headers=headers,
-            timeout=httpx.Timeout(15.0),
+            timeout=15.0,
             follow_redirects=True,
-            proxy=proxy_url or None,
         ) as client:
             resp = await client.post(url, json=bgm_body)
     except Exception as exc:

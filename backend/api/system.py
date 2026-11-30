@@ -28,6 +28,7 @@ from backend.core.config import (
     THUMBS_DIR,
     WALLPAPERS_DIR,
 )
+from backend.core.http_client import build_pooled_async_client
 from backend.core.scraper_cache import clear_scraper_caches
 from backend.core.scraper_settings import (
     load_scraper_settings,
@@ -761,13 +762,13 @@ async def check_github_update(db: AsyncSession = Depends(get_db)) -> dict[str, A
     }
 
     try:
-        async with httpx.AsyncClient(
-            proxy=proxy_url or None,
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
             timeout=10.0,
             follow_redirects=True,
         ) as client:
             resp = await client.get(api_url, headers=headers)
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, ImportError) as exc:
         logger.info("GitHub update check failed (%s): %s", GITHUB_REPO, exc)
         return {
             "status": "error",

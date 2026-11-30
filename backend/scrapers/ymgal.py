@@ -13,8 +13,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -157,7 +159,13 @@ class YMGalScraper(BaseScraper):
         m = re.search(r"(\d+)", raw)
         return m.group(1) if m else ""
 
-    async def _get_access_token(self, client, *, force_refresh: bool = False) -> str:
+    async def _get_access_token(
+        self,
+        client,
+        *,
+        force_refresh: bool = False,
+        raise_on_error: bool = False,
+    ) -> str:
         cid, csec = self._effective_credentials()
         cache_key = (cid, csec)
         now = time.monotonic()
@@ -190,8 +198,20 @@ class YMGalScraper(BaseScraper):
                     if token_val:
                         _TOKEN_CACHE[cache_key] = (token_val, now_inner + max(60, expires_in - 60))
                         return token_val
+                    if raise_on_error:
+                        raise ScraperRequestError("鉴权响应缺少访问令牌")
+                elif raise_on_error:
+                    if resp.status_code == 429:
+                        raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+                    if resp.status_code in (400, 401, 403):
+                        raise ScraperRequestError(f"鉴权被拒 (HTTP {resp.status_code})")
+                    raise ScraperRequestError(f"鉴权接口返回异常 (HTTP {resp.status_code})")
+            except ScraperRequestError:
+                raise
             except Exception as exc:
-                logger.debug("YMGal OAuth token fetch failed: %s", exc)
+                logger.debug("YMGal OAuth token fetch failed: %r", exc)
+                if raise_on_error:
+                    raise
             return ""
 
         lock = _get_token_lock()
@@ -200,21 +220,44 @@ class YMGalScraper(BaseScraper):
         async with lock:
             return await _fetch_token()
 
-    async def _authorized_get(self, client, url: str, params: dict[str, Any]) -> dict[str, Any] | None:
-        token = await self._get_access_token(client, force_refresh=False)
+    async def _authorized_get(
+        self,
+        client,
+        url: str,
+        params: dict[str, Any],
+        *,
+        raise_on_error: bool = False,
+    ) -> dict[str, Any] | None:
+        token = await self._get_access_token(
+            client,
+            force_refresh=False,
+            raise_on_error=raise_on_error,
+        )
         headers: dict[str, str] = {"version": "1", "Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
         resp = await client.get(url, params=params, headers=headers)
-        if resp.status_code == 401 and token:
-            # 遵照官方建议：遇到 Token 失效拒绝时即时刷新重试一次
-            token = await self._get_access_token(client, force_refresh=True)
+        if resp.status_code == 401:
+            # 遵照官方建议：遇到 Token 失效或此前为空导致 401 时即时刷新重试一次
+            token = await self._get_access_token(
+                client,
+                force_refresh=True,
+                raise_on_error=raise_on_error,
+            )
             if token:
                 headers["Authorization"] = f"Bearer {token}"
                 resp = await client.get(url, params=params, headers=headers)
 
         if resp.status_code != 200:
+            if raise_on_error:
+                if resp.status_code == 429:
+                    raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+                if resp.status_code in (401, 403):
+                    raise ScraperRequestError(f"接口鉴权被拒或触发风控 (HTTP {resp.status_code})")
+                if resp.status_code >= 500:
+                    raise ScraperRequestError(f"上游服务异常 (HTTP {resp.status_code})")
+                raise ScraperRequestError(f"接口返回异常 (HTTP {resp.status_code})")
             return None
         try:
             return resp.json()
@@ -427,10 +470,19 @@ class YMGalScraper(BaseScraper):
             "pageNum": 1,
             "pageSize": capped,
         }
+        per_attempt_timeout = min(self.timeout, 5.5)
         for attempt in range(2):
             try:
-                async with self._build_client(fresh_connection=(attempt > 0)) as client:
-                    payload = await self._authorized_get(client, YMGAL_SEARCH_URL, params)
+                async with self._build_client(
+                    timeout=per_attempt_timeout,
+                    fresh_connection=(attempt > 0),
+                ) as client:
+                    payload = await self._authorized_get(
+                        client,
+                        YMGAL_SEARCH_URL,
+                        params,
+                        raise_on_error=True,
+                    )
                     if not payload:
                         return []
                     data = payload.get("data")
@@ -454,10 +506,12 @@ class YMGalScraper(BaseScraper):
                     logger.debug("YMGal search transient failure for %r, retrying fresh: %r", q, exc)
                     continue
                 logger.warning("YMGal search failed for %r: %r", q, exc)
-                return []
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+            except ScraperRequestError:
+                raise
             except Exception as exc:
                 logger.warning("YMGal search failed for %r: %r", q, exc)
-                return []
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
         return []
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:

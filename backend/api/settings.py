@@ -3,7 +3,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.http_client import close_shared_transports, invalidate_proxy_url_cache
+from backend.core.http_client import (
+    close_shared_transports,
+    invalidate_proxy_url_cache,
+    normalize_proxy_url,
+)
 from backend.core.scraper_cache import clear_scraper_caches
 from backend.core.scraper_settings import (
     is_masked_placeholder,
@@ -114,6 +118,12 @@ async def update_setting(
         raise HTTPException(status_code=400, detail=f"非法的排序方向: {payload.value}")
 
     value_to_store = payload.value
+
+    if key == "proxy_url":
+        try:
+            value_to_store = normalize_proxy_url(str(payload.value or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     if key == "bangumi_token":
         incoming = str(payload.value or "").strip()

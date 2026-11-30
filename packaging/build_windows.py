@@ -56,6 +56,7 @@ HIDDEN_IMPORTS = [
     "PIL.WebPImagePlugin",
     "cramjam",
     "h2",
+    "socksio",
 ]
 
 

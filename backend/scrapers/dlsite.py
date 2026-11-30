@@ -13,8 +13,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -362,11 +364,15 @@ class DLsiteScraper(BaseScraper):
         results: list[ScraperSearchResult] = []
         seen_codes: set[str] = set()
 
+        any_ok_resp = False
+        last_exc: Exception | None = None
+        last_err_status: int | None = None
+
         async with self._build_client(headers=self._headers(), cookies=self._cookies()) as client:
             # 1. DLsite Suggest JSON 并发检索（响应快、结构化程度高）
             sites = ("adult-jp", "general-jp") if self.allow_nsfw else ("general-jp",)
 
-            async def _fetch_suggest(site: str) -> tuple[str, list[Any]]:
+            async def _fetch_suggest(site: str) -> tuple[str, list[Any], bool, int | None, Exception | None]:
                 try:
                     resp = await client.get(
                         DLSITE_SUGGEST_URL,
@@ -378,20 +384,26 @@ class DLsiteScraper(BaseScraper):
                         },
                     )
                     if resp.status_code != 200:
-                        return site, []
+                        return site, [], False, resp.status_code, None
                     data = resp.json()
                     works = data.get("work") if isinstance(data, dict) else []
-                    return site, (works if isinstance(works, list) else [])
+                    return site, (works if isinstance(works, list) else []), True, 200, None
                 except Exception as exc:
-                    logger.debug("DLsite suggest (%s) failed for %r: %s", site, q, exc)
-                    return site, []
+                    logger.debug("DLsite suggest (%s) failed for %r: %r", site, q, exc)
+                    return site, [], False, None, exc
 
             if len(sites) > 1:
                 suggest_batches = await asyncio.gather(*[_fetch_suggest(s) for s in sites])
             else:
                 suggest_batches = [await _fetch_suggest(sites[0])]
 
-            for site, works in suggest_batches:
+            for site, works, ok_resp, status_code, exc in suggest_batches:
+                if ok_resp:
+                    any_ok_resp = True
+                elif exc is not None:
+                    last_exc = exc
+                elif status_code is not None and status_code >= 400:
+                    last_err_status = status_code
                 for w in works:
                     if not isinstance(w, dict):
                         continue
@@ -431,6 +443,10 @@ class DLsiteScraper(BaseScraper):
                 )
                 try:
                     resp = await client.get(search_url)
+                    if resp.status_code == 200:
+                        any_ok_resp = True
+                    elif resp.status_code >= 400:
+                        last_err_status = resp.status_code
                     if resp.status_code == 200 and resp.text:
                         found_codes: list[str] = []
                         for m in _FSR_WORK_RE.finditer(resp.text):
@@ -449,7 +465,19 @@ class DLsiteScraper(BaseScraper):
                                 if isinstance(detail, ScraperGameDetail):
                                     results.append(detail)
                 except Exception as exc:
-                    logger.debug("DLsite FSR search failed for %r: %s", q, exc)
+                    last_exc = exc
+                    logger.debug("DLsite FSR search failed for %r: %r", q, exc)
+
+        if not results and not any_ok_resp:
+            if last_exc is not None:
+                logger.warning("DLsite search failed for %r: %r", q, last_exc)
+                raise ScraperRequestError(format_scraper_error_zh(last_exc)) from last_exc
+            if last_err_status in (401, 403):
+                raise ScraperRequestError(f"访问受限或地区拦截 (HTTP {last_err_status})")
+            if last_err_status == 429:
+                raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+            if last_err_status is not None and last_err_status >= 500:
+                raise ScraperRequestError(f"上游服务异常 (HTTP {last_err_status})")
 
         return results[:capped]
 

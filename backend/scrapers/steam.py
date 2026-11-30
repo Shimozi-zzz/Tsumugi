@@ -15,8 +15,10 @@ from backend.core.http_client import build_pooled_async_client
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -337,24 +339,33 @@ class SteamScraper(BaseScraper):
             if not _PURE_APPID_RE.match(q):
                 return []
 
-        try:
-            async with self._build_client() as client:
-                resp = await client.get(
-                    STEAM_SEARCH_URL,
-                    params={"term": q, "l": "schinese", "cc": "CN"},
-                )
-                resp.raise_for_status()
-                items = resp.json().get("items") or []
-                if not items:
+        items: list[Any] = []
+        for attempt in range(2):
+            try:
+                async with self._build_client(fresh_connection=(attempt > 0)) as client:
                     resp = await client.get(
                         STEAM_SEARCH_URL,
-                        params={"term": q, "l": "schinese", "cc": "US"},
+                        params={"term": q, "l": "schinese", "cc": "CN"},
                     )
                     resp.raise_for_status()
                     items = resp.json().get("items") or []
-        except Exception as exc:
-            logger.warning("Steam search failed for %r: %s", q, exc)
-            return []
+                    if not items:
+                        resp = await client.get(
+                            STEAM_SEARCH_URL,
+                            params={"term": q, "l": "schinese", "cc": "US"},
+                        )
+                        resp.raise_for_status()
+                        items = resp.json().get("items") or []
+                    break
+            except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Steam search transient failure for %r, retrying fresh: %r", q, exc)
+                    continue
+                logger.warning("Steam search failed for %r: %r", q, exc)
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+            except Exception as exc:
+                logger.warning("Steam search failed for %r: %r", q, exc)
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
         results: list[ScraperSearchResult] = []
         for entry in items[:limit]:

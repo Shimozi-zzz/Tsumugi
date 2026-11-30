@@ -13,8 +13,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
 )
 
@@ -297,9 +299,11 @@ class IGDBScraper(BaseScraper):
         try:
             entries = await self._query_games(body)
             return [self._parse_game(item, as_detail=False) for item in entries if isinstance(item, dict)]
+        except ScraperRequestError:
+            raise
         except Exception as exc:
-            logger.warning("IGDB search failed for %r: %s", q, exc)
-            return []
+            logger.warning("IGDB search failed for %r: %r", q, exc)
+            raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:
         if not self.is_configured():

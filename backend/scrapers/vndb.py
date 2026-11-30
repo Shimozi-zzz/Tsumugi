@@ -10,8 +10,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
 )
 
@@ -251,14 +253,23 @@ class VNDBScraper(BaseScraper):
             "sort": "searchrank",
             "results": max(1, min(limit, 25)),
         }
-        try:
-            async with self._build_client() as client:
-                resp = await client.post(VNDB_API_URL, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as exc:
-            logger.warning("VNDB search failed for %r: %s", q, exc)
-            return []
+        data: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                async with self._build_client(fresh_connection=(attempt > 0)) as client:
+                    resp = await client.post(VNDB_API_URL, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    break
+            except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("VNDB search transient failure for %r, retrying fresh: %r", q, exc)
+                    continue
+                logger.warning("VNDB search failed for %r: %r", q, exc)
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+            except Exception as exc:
+                logger.warning("VNDB search failed for %r: %r", q, exc)
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
         results = data.get("results") or []
         return [self._parse_vn_entry(item, as_detail=False) for item in results if isinstance(item, dict)]

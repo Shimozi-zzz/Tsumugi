@@ -17,16 +17,27 @@ def _mark_future_retrieved(fut: asyncio.Future[Any]) -> None:
             pass
 
 
+class _InflightEntry:
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
 class AsyncTTLCache:
     """
-    轻量级进程内 LRU + TTL 异步缓存，带同事件循环 Singleflight 并发去重。
+    轻量级进程内 LRU + TTL 异步缓存，带同事件循环 Singleflight 并发去重与取消隔离：
+    - 多个并发调用共享同一次底层拉取；
+    - 单个调用方取消（如切源/断连/超时）不会把 CancelledError 传播给仍在等待的其他调用方；
+    - 仅当全部等待方均退出时才取消底层任务，避免悬挂连接泄漏。
     """
 
     def __init__(self, max_size: int = 256, ttl: float = 300.0) -> None:
         self.max_size = max(1, int(max_size))
         self.ttl = max(1.0, float(ttl))
         self._entries: OrderedDict[str, tuple[Any, float]] = OrderedDict()
-        self._inflight: dict[tuple[int, str], asyncio.Future[Any]] = {}
+        self._inflight: dict[tuple[int, str], _InflightEntry] = {}
 
     def get(self, key: str) -> tuple[bool, Any]:
         entry = self._entries.get(key)
@@ -69,29 +80,54 @@ class AsyncTTLCache:
                 self.set(key, clone_fn(res) if clone_fn else res)
             return res
 
-        existing_fut = self._inflight.get(inflight_key)
-        if existing_fut is not None and not existing_fut.done():
-            res = await asyncio.shield(existing_fut)
-            return clone_fn(res) if clone_fn else res
+        for _ in range(2):
+            hit, cached = self.get(key)
+            if hit:
+                return clone_fn(cached) if clone_fn else cached
 
-        fut: asyncio.Future[Any] = loop.create_future()
-        fut.add_done_callback(_mark_future_retrieved)
-        self._inflight[inflight_key] = fut
+            entry = self._inflight.get(inflight_key)
+            if entry is None or entry.task.done():
+                entry_holder: list[_InflightEntry] = []
 
-        try:
-            res = await fetcher()
-            if should_cache is None or should_cache(res):
-                self.set(key, clone_fn(res) if clone_fn else res)
-            if not fut.done():
-                fut.set_result(res)
-            return clone_fn(res) if clone_fn else res
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-            raise
-        finally:
-            if self._inflight.get(inflight_key) is fut:
-                self._inflight.pop(inflight_key, None)
+                async def _runner() -> T:
+                    try:
+                        res_inner = await fetcher()
+                        if should_cache is None or should_cache(res_inner):
+                            self.set(key, clone_fn(res_inner) if clone_fn else res_inner)
+                        return res_inner
+                    finally:
+                        if entry_holder and self._inflight.get(inflight_key) is entry_holder[0]:
+                            self._inflight.pop(inflight_key, None)
+
+                task = loop.create_task(_runner())
+                task.add_done_callback(_mark_future_retrieved)
+                entry = _InflightEntry(task)
+                entry_holder.append(entry)
+                self._inflight[inflight_key] = entry
+
+            entry.waiters += 1
+            try:
+                res = await asyncio.shield(entry.task)
+                return clone_fn(res) if clone_fn else res
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                # 若是当前调用方自身被取消，正常向上传播；否则说明仅旧领跑任务被取消，自动重跑接棒
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise
+                if not entry.task.cancelled():
+                    raise
+                continue
+            finally:
+                entry.waiters -= 1
+                if entry.waiters <= 0 and not entry.task.done():
+                    if self._inflight.get(inflight_key) is entry:
+                        self._inflight.pop(inflight_key, None)
+                    entry.task.cancel()
+
+        res = await fetcher()
+        if should_cache is None or should_cache(res):
+            self.set(key, clone_fn(res) if clone_fn else res)
+        return clone_fn(res) if clone_fn else res
 
 
 search_cache = AsyncTTLCache(max_size=256, ttl=300.0)

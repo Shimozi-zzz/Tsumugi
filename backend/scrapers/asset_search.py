@@ -13,8 +13,10 @@ from pydantic import BaseModel, Field
 import yt_dlp
 
 from backend.core.config import ASSETS_DIR, DATA_DIR
+from backend.core.http_client import get_effective_proxy_fingerprint
 from backend.core.scraper_cache import asset_cache
 from backend.scrapers.bangumi import BangumiScraper
+from backend.scrapers.base import ScraperRequestError, format_scraper_error_zh
 from backend.scrapers.bilibili import (
     BILIBILI_REFERER,
     BILIBILI_USER_AGENT,
@@ -240,6 +242,12 @@ async def _fetch_sgdb_candidates(
 
             if not games and query:
                 search_resp = await client.get(f"{SGDB_API_BASE}/search/autocomplete/{quote(query)}")
+                if search_resp.status_code in (401, 403):
+                    raise ScraperRequestError(f"API Key 无效或无权限 (HTTP {search_resp.status_code})")
+                if search_resp.status_code == 429:
+                    raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+                if search_resp.status_code >= 500:
+                    raise ScraperRequestError(f"上游服务异常 (HTTP {search_resp.status_code})")
                 if search_resp.status_code == 200:
                     games = search_resp.json().get("data") or []
             if not games:
@@ -288,9 +296,11 @@ async def _fetch_sgdb_candidates(
                     break
 
             return candidates, []
+    except ScraperRequestError:
+        raise
     except Exception as exc:
-        logger.debug("SteamGridDB asset search (%s) failed for %r: %s", asset_type, query, exc)
-        return [], []
+        logger.warning("SteamGridDB asset search (%s) failed for %r: %r", asset_type, query, exc)
+        raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
 
 # ──────────────────── VNDB 多候选拉取 ────────────────────
@@ -321,15 +331,23 @@ async def _fetch_vndb_candidates(
         "results": 8 if asset_type in ("cover", "spine") else 4,
     }
 
-    try:
-        async with scraper._build_client(timeout=12.0) as client:
-            resp = await client.post(VNDB_API_URL, json=payload)
-            if resp.status_code != 200:
-                return []
-            entries = resp.json().get("results") or []
-    except Exception as exc:
-        logger.debug("VNDB asset search (%s) failed for %r: %s", asset_type, query, exc)
-        return []
+    entries: list[Any] = []
+    for attempt in range(2):
+        try:
+            async with scraper._build_client(timeout=10.0, fresh_connection=(attempt > 0)) as client:
+                resp = await client.post(VNDB_API_URL, json=payload)
+                resp.raise_for_status()
+                entries = resp.json().get("results") or []
+                break
+        except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+            if attempt == 0:
+                logger.debug("VNDB asset search transient failure (%s) for %r, retrying fresh: %r", asset_type, query, exc)
+                continue
+            logger.warning("VNDB asset search (%s) failed for %r: %r", asset_type, query, exc)
+            raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+        except Exception as exc:
+            logger.warning("VNDB asset search (%s) failed for %r: %r", asset_type, query, exc)
+            raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
     candidates: list[AssetCandidate] = []
     seen_urls: set[str] = set()
@@ -701,9 +719,11 @@ async def _fetch_steam_candidates(
                             return candidates
                 return candidates
 
+    except ScraperRequestError:
+        raise
     except Exception as exc:
-        logger.debug("Steam asset search (%s) failed for %r: %s", asset_type, query, exc)
-        return []
+        logger.warning("Steam asset search (%s) failed for %r: %r", asset_type, query, exc)
+        raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
     return []
 
@@ -1042,6 +1062,7 @@ async def _search_image_pipeline(
     enabled_sources: dict[str, bool] | None = None,
     per_source_timeout: float = IMAGE_SOURCE_TIMEOUT_SEC,
     collect_warnings: bool = True,
+    source_errors_out: dict[str, str] | None = None,
 ) -> tuple[list[AssetCandidate], list[str]]:
     """
     单一资产类型的图片候选并发检索管线。
@@ -1147,9 +1168,10 @@ async def _search_image_pipeline(
                 src_name, search_q, record_warnings=record_warnings
             )
 
+        proxy_fp = get_effective_proxy_fingerprint(proxy_part)
         cache_key = (
             f"asset:{fetch_type}:{src_name}:{search_q}:{steam_appid}:"
-            f"{allow_nsfw_flag}:{proxy_part}:{cred_part}"
+            f"{allow_nsfw_flag}:{proxy_fp}:{cred_part}"
         )
         return await asset_cache.get_or_fetch(
             cache_key,
@@ -1173,7 +1195,7 @@ async def _search_image_pipeline(
         items = await _query_single_source(src_name, query, record_warnings=collect_warnings)
         if items or not alt_titles or not _can_retry_alt(src_name):
             return items
-        # 主关键词未命中时，自动回退别名/原名再试一次，避免中日文标题差异导致漏源
+        # 主关键词正常返回但无匹配时，自动回退别名/原名再试一次，避免中日文标题差异导致漏源
         for alt_q in alt_titles[:1]:
             alt_items = await _query_single_source(src_name, alt_q, record_warnings=False)
             if alt_items:
@@ -1187,22 +1209,28 @@ async def _search_image_pipeline(
                 timeout=per_source_timeout,
             )
         except asyncio.TimeoutError:
-            logger.debug(
+            err_msg = f"请求超时 (>{per_source_timeout:.0f}s)"
+            logger.warning(
                 "Asset search source=%s (%s) timed out after %.1fs for %r",
                 src_name,
                 fetch_type,
                 per_source_timeout,
                 query,
             )
+            if source_errors_out is not None:
+                source_errors_out[src_name] = err_msg
             return []
         except Exception as exc:
-            logger.debug(
+            err_msg = format_scraper_error_zh(exc)
+            logger.warning(
                 "Asset search source=%s (%s) failed for %r: %s",
                 src_name,
                 fetch_type,
                 query,
                 exc,
             )
+            if source_errors_out is not None:
+                source_errors_out[src_name] = err_msg
             return []
 
     batches = await asyncio.gather(
@@ -1350,9 +1378,12 @@ async def search_asset_candidates(
     }
 
     warnings: list[str] = []
+    source_errors: dict[str, str] = {}
     merged: list[AssetCandidate] = []
 
     if is_hero_search:
+        hero_errors: dict[str, str] = {}
+        cover_errors: dict[str, str] = {}
         # Hero 查图：并发执行 Hero 背景管线 + 与封面原图完全相同的 Cover 搜索管线
         hero_res, cover_res = await asyncio.gather(
             _search_image_pipeline(
@@ -1365,6 +1396,7 @@ async def search_asset_candidates(
                 enabled_sources=enabled_sources,
                 per_source_timeout=per_source_timeout,
                 collect_warnings=True,
+                source_errors_out=hero_errors,
             ),
             _search_image_pipeline(
                 "cover",
@@ -1376,6 +1408,7 @@ async def search_asset_candidates(
                 enabled_sources=enabled_sources,
                 per_source_timeout=per_source_timeout,
                 collect_warnings=False,
+                source_errors_out=cover_errors,
             ),
             return_exceptions=True,
         )
@@ -1388,6 +1421,14 @@ async def search_asset_candidates(
         raw_cover_items: list[AssetCandidate] = []
         if isinstance(cover_res, tuple):
             raw_cover_items, _ = cover_res
+
+        succeeded_sources = {
+            SOURCE_ALIASES.get((it.source or "").strip().lower(), (it.source or "").strip().lower())
+            for it in (*raw_hero_items, *raw_cover_items)
+        }
+        for src_id, err_msg in {**cover_errors, **hero_errors}.items():
+            if src_id not in succeeded_sources:
+                source_errors[src_id] = err_msg
 
         hero_items: list[AssetCandidate] = []
         items_by_url: dict[str, AssetCandidate] = {}
@@ -1438,6 +1479,7 @@ async def search_asset_candidates(
             enabled_sources=enabled_sources,
             per_source_timeout=per_source_timeout,
             collect_warnings=True,
+            source_errors_out=source_errors,
         )
         warnings.extend(pipe_warnings)
         for item in pipe_items:
@@ -1455,6 +1497,7 @@ async def search_asset_candidates(
         "sgdb_configured": bool(sgdb_key),
         "steam_empty": False,
         "warnings": dedup_warnings,
+        "source_errors": source_errors,
         "items": [it.model_dump() for it in merged],
     }
 
@@ -1751,7 +1794,8 @@ async def search_asset_candidates_stream(
         fetch_t: Literal["cover", "spine", "logo", "hero"],
         src_name: str,
         collect_w: bool,
-    ) -> tuple[str, str, list[AssetCandidate], list[str]]:
+    ) -> tuple[str, str, list[AssetCandidate], list[str], str]:
+        job_errors: dict[str, str] = {}
         items_found, warns = await _search_image_pipeline(
             fetch_t,
             query=cleaned_q,
@@ -1762,22 +1806,30 @@ async def search_asset_candidates_stream(
             enabled_sources=enabled_sources,
             per_source_timeout=per_source_timeout,
             collect_warnings=collect_w,
+            source_errors_out=job_errors,
         )
         role = "hero" if fetch_t == "hero" else ("cover" if fetch_t in ("cover", "spine") else "logo")
-        return role, src_name, items_found, warns
+        return role, src_name, items_found, warns, job_errors.get(src_name, "")
 
     tasks = [asyncio.create_task(_run_job(ft, src, cw)) for ft, src, cw in job_specs]
     items_by_url: dict[str, AssetCandidate] = {}
     all_warnings: list[str] = []
+    source_errors: dict[str, str] = {}
+    succeeded_sources: set[str] = set()
     completed_count = 0
 
     try:
         for fut in asyncio.as_completed(tasks):
-            role, src_name, batch, warns = await fut
+            role, src_name, batch, warns, err_msg = await fut
             completed_count += 1
             for w in warns:
                 if w not in all_warnings:
                     all_warnings.append(w)
+            if batch:
+                succeeded_sources.add(src_name)
+                source_errors.pop(src_name, None)
+            elif err_msg and src_name not in succeeded_sources:
+                source_errors[src_name] = err_msg
 
             new_items: list[dict[str, Any]] = []
             updated_items: list[dict[str, Any]] = []
@@ -1840,6 +1892,7 @@ async def search_asset_candidates_stream(
                     "new_items": new_items,
                     "updated_items": updated_items,
                     "warnings": warns,
+                    "error": err_msg if src_name not in succeeded_sources else "",
                     "completed_count": completed_count,
                     "total_count": total_count,
                 },
@@ -1854,6 +1907,7 @@ async def search_asset_candidates_stream(
         "data": {
             "count": len(items_by_url),
             "warnings": all_warnings,
+            "source_errors": source_errors,
             "steam_empty": False,
             "completed_count": completed_count,
             "total_count": total_count,

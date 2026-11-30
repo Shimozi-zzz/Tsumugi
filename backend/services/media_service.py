@@ -18,6 +18,7 @@ from pypinyin import Style, pinyin
 import yt_dlp
 
 from backend.core.config import ASSETS_DIR, DATA_DIR, THUMBS_CACHE_DIR
+from backend.core.http_client import build_pooled_async_client
 from backend.scrapers.bilibili import BILIBILI_REFERER, BILIBILI_USER_AGENT
 from backend.services.task_manager import task_manager
 from backend.services.thumbnail_service import (
@@ -446,11 +447,11 @@ async def _download_direct_video_stream(
         "Accept": "*/*",
     }
 
-    async with httpx.AsyncClient(
+    async with build_pooled_async_client(
+        proxy_url=proxy_url,
         headers=headers,
         timeout=httpx.Timeout(20.0, read=120.0),
         follow_redirects=True,
-        proxy=(proxy_url.strip() or None),
     ) as client:
         async with client.stream("GET", url) as resp:
             resp.raise_for_status()

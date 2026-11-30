@@ -11,8 +11,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -197,14 +199,18 @@ class BangumiScraper(BaseScraper):
         capped = max(1, min(limit, 20))
         headers = self._auth_headers()
 
+        filter_obj: dict[str, Any] = {"type": [4]}
+        # Bangumi API v0 仅在明确排除 R18 时传 nsfw=False；
+        # 允许 NSFW 时省略 nsfw 字段（与 test_connection 保持一致），避免无 Token 时传 nsfw=True 被过滤成空列表。
+        if not self.allow_nsfw:
+            filter_obj["nsfw"] = False
+
         payload: dict[str, Any] = {
             "keyword": q,
             "sort": "match",
-            "filter": {
-                "type": [4],
-                "nsfw": True if self.allow_nsfw else False,
-            },
+            "filter": filter_obj,
         }
+        last_exc: Exception | None = None
         for attempt in range(2):
             try:
                 async with self._build_client(headers=headers, fresh_connection=(attempt > 0)) as client:
@@ -216,33 +222,46 @@ class BangumiScraper(BaseScraper):
                     if resp.status_code == 200:
                         data = resp.json()
                         items = data.get("data") or []
-                        return [
-                            self._parse_subject(it, as_detail=False)
-                            for it in items
-                            if isinstance(it, dict)
-                        ]
+                        if items:
+                            return [
+                                self._parse_subject(it, as_detail=False)
+                                for it in items
+                                if isinstance(it, dict)
+                            ]
 
                     fallback_resp = await client.get(
                         f"{BGM_BASE_URL}/search/subject/{quote(q)}",
                         params={"type": 4, "responseGroup": "large", "max_results": capped},
                     )
+                    if fallback_resp.status_code == 404:
+                        return []
+                    if fallback_resp.status_code == 200:
+                        fb_data = fallback_resp.json()
+                        fb_list = fb_data.get("list") or [] if isinstance(fb_data, dict) else []
+                        return [
+                            self._parse_subject(it, as_detail=False)
+                            for it in fb_list
+                            if isinstance(it, dict)
+                        ]
+
+                    # 若 v0 已正常返回 200 空结果且旧接口异常（非网络错误），按正常无匹配处理
+                    if resp.status_code == 200:
+                        return []
                     fallback_resp.raise_for_status()
-                    fb_data = fallback_resp.json()
-                    fb_list = fb_data.get("list") or []
-                    return [
-                        self._parse_subject(it, as_detail=False)
-                        for it in fb_list
-                        if isinstance(it, dict)
-                    ]
             except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                last_exc = exc
                 if attempt == 0:
                     logger.debug("Bangumi search transient failure for %r, retrying fresh: %r", q, exc)
                     continue
                 logger.warning("Bangumi search failed for %r: %r", q, exc)
-                return []
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+            except ScraperRequestError:
+                raise
             except Exception as exc:
                 logger.warning("Bangumi search failed for %r: %r", q, exc)
-                return []
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
+        if last_exc is not None:
+            raise ScraperRequestError(format_scraper_error_zh(last_exc)) from last_exc
         return []
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:

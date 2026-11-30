@@ -12,8 +12,10 @@ from backend.core.scraper_settings import sanitize_touchgal_token
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -252,6 +254,12 @@ class TouchGalScraper(BaseScraper):
         async with self._build_client(headers=self._headers()) as client:
             try:
                 resp = await client.get(f"{TOUCHGAL_API_BASE}/games/search", params=params)
+                if resp.status_code in (401, 403):
+                    raise ScraperRequestError(f"API Key 无效或无访问权限 (HTTP {resp.status_code})")
+                if resp.status_code == 429:
+                    raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+                if resp.status_code >= 500:
+                    raise ScraperRequestError(f"上游服务异常 (HTTP {resp.status_code})")
                 if resp.status_code != 200:
                     logger.debug(
                         "TouchGal API v1 search returned HTTP %s for %r",
@@ -269,9 +277,11 @@ class TouchGalScraper(BaseScraper):
                 if not self.allow_nsfw:
                     items = [it for it in items if not it.is_nsfw]
                 return items
+            except ScraperRequestError:
+                raise
             except Exception as exc:
-                logger.debug("TouchGal API v1 search failed: %s", exc)
-        return []
+                logger.warning("TouchGal API v1 search failed for %r: %r", q, exc)
+                raise ScraperRequestError(format_scraper_error_zh(exc)) from exc
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:
         raw = (source_id or "").strip()

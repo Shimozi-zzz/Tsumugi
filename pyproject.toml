@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.14.3",
     "pypinyin>=0.55.0",
     "python-multipart>=0.0.34",
+    "socksio>=1.0.0",
     "sqlalchemy[asyncio]>=2.1.9",
     "uvicorn[standard]>=0.54.0",
     "yt-dlp>=2026.10.26",

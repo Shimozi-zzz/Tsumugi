@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Iterable
 import re
 import time
@@ -11,6 +12,38 @@ import httpx
 from pydantic import BaseModel, Field
 
 from backend.core.http_client import build_pooled_async_client
+
+
+class ScraperRequestError(RuntimeError):
+    """封装单源网络、代理、鉴权或上游服务异常，便于调度层精准呈现而非静默伪装为空结果"""
+
+
+def format_scraper_error_zh(exc: BaseException) -> str:
+    """将常见 httpx / 代理 / 网络底层异常转为简洁清晰的中文原因提示"""
+    if isinstance(exc, ScraperRequestError):
+        return str(exc)
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException)):
+        return "请求超时"
+    if isinstance(exc, httpx.ProxyError):
+        return "代理连接失败，请检查代理地址或系统代理"
+    if isinstance(exc, httpx.ConnectError):
+        return "网络连接失败，请检查网络或代理设置"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (401, 403):
+            return f"访问受限或鉴权失败 (HTTP {code})"
+        if code == 429:
+            return "请求过于频繁，触发限流 (HTTP 429)"
+        if code >= 500:
+            return f"上游服务异常 (HTTP {code})"
+        return f"接口返回异常 (HTTP {code})"
+    if isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError, httpx.NetworkError)):
+        return "网络连接被中断，请稍后重试"
+    if isinstance(exc, ImportError) and "socksio" in str(exc).lower():
+        return "当前环境缺少 SOCKS 代理组件 (socksio)"
+    if isinstance(exc, ValueError):
+        return str(exc) or "请求参数或代理配置无效"
+    return str(exc) or type(exc).__name__
 
 _PURE_DIGITS_RE = re.compile(r"^\d+(?:年)?$")
 _SPLIT_ENTITY_RE = re.compile(r"[,，/、;；]+")
@@ -532,7 +565,7 @@ class BaseScraper(ABC):
     def _build_client(
         self,
         headers: dict[str, str] | None = None,
-        timeout: float | None = None,
+        timeout: float | httpx.Timeout | None = None,
         cookies: dict[str, str] | None = None,
         fresh_connection: bool = False,
     ) -> httpx.AsyncClient:
@@ -548,11 +581,18 @@ class BaseScraper(ABC):
         if headers:
             default_headers.update(headers)
 
+        raw_timeout = timeout if timeout is not None else self.timeout
+        if isinstance(raw_timeout, httpx.Timeout):
+            effective_timeout: float | httpx.Timeout = raw_timeout
+        else:
+            t_float = float(raw_timeout)
+            effective_timeout = httpx.Timeout(t_float, connect=min(4.5, t_float))
+
         return build_pooled_async_client(
             proxy_url=self.proxy_url,
             headers=default_headers,
             cookies=cookies,
-            timeout=timeout if timeout is not None else self.timeout,
+            timeout=effective_timeout,
             follow_redirects=True,
             fresh_connection=fresh_connection,
         )

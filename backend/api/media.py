@@ -421,17 +421,18 @@ async def proxy_media_resource(
     proxy_url = await get_cached_proxy_url(db)
 
     req_headers = build_media_proxy_headers(target_url, range_header=range_header)
-    client = build_pooled_async_client(
-        proxy_url=proxy_url,
-        timeout=httpx.Timeout(15.0, read=60.0),
-        follow_redirects=True,
-    )
-
+    client: httpx.AsyncClient | None = None
     try:
+        client = build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=httpx.Timeout(15.0, read=60.0),
+            follow_redirects=True,
+        )
         req = client.build_request("GET", target_url, headers=req_headers)
         upstream_resp = await client.send(req, stream=True)
     except Exception as exc:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
         logger.warning("Media proxy upstream request failed for %s: %s", target_url, exc)
         raise HTTPException(status_code=502, detail=format_download_error_zh(exc, media_kind="video"))
 
@@ -531,12 +532,13 @@ async def proxy_remote_video_stream(
     if range_header:
         req_headers["Range"] = range_header
 
-    client = build_pooled_async_client(
-        proxy_url=proxy_url,
-        timeout=httpx.Timeout(15.0, read=60.0),
-        follow_redirects=True,
-    )
+    client: httpx.AsyncClient | None = None
     try:
+        client = build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=httpx.Timeout(15.0, read=60.0),
+            follow_redirects=True,
+        )
         req = client.build_request("GET", stream_url, headers=req_headers)
         upstream_resp = await client.send(req, stream=True)
         if upstream_resp.status_code >= 400:
@@ -550,7 +552,8 @@ async def proxy_remote_video_stream(
     except HTTPException:
         raise
     except Exception as exc:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
         raise HTTPException(status_code=502, detail=format_download_error_zh(exc, media_kind="video"))
 
     media_type = upstream_resp.headers.get("content-type") or "video/mp4"

@@ -25,6 +25,7 @@ from backend.core.http_client import (
     get_cached_proxy_url,
     get_shared_transport,
     invalidate_proxy_url_cache,
+    normalize_proxy_url,
 )
 from backend.core.scraper_cache import AsyncTTLCache, ByteLRUTTLCache, clear_scraper_caches
 from backend.services.asset_downloader import _build_asset_headers
@@ -33,11 +34,14 @@ from backend.db.models import AppStateSetting, Game, GameMediaPath, PlayRecord
 from backend.main import app
 from backend.scrapers import asset_search as asset_search_mod
 from backend.scrapers.asset_search import AssetCandidate
-from backend.scrapers.base import BaseScraper, ScraperGameDetail, ScraperSearchResult
+from backend.scrapers.bangumi import BangumiScraper
+from backend.scrapers.base import BaseScraper, ScraperGameDetail, ScraperRequestError, ScraperSearchResult
 from backend.scrapers.dlsite import DLsiteScraper
 from backend.scrapers.kungal import KungalScraper, _WORKING_DETAIL_IDX, _WORKING_SEARCH_IDX
 from backend.scrapers.manager import ScraperManager
 from backend.scrapers.steam import SteamScraper
+from backend.scrapers.vndb import VNDBScraper
+from backend.scrapers.ymgal import YMGalScraper, _TOKEN_CACHE as _YMGAL_TOKEN_CACHE
 
 
 def _parse_sse_events(body_text: str) -> list[tuple[str, dict]]:
@@ -1074,6 +1078,248 @@ class StreamingAndAsyncImportApiTestCase(unittest.IsolatedAsyncioTestCase):
                     params={"url": "https://cdn.ymgal.games/octet-html.bin"},
                 )
                 self.assertEqual(r4.status_code, 400)
+
+
+class RealPoolConcurrencyAndProxyRegressionTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        clear_scraper_caches()
+        _YMGAL_TOKEN_CACHE.clear()
+        await close_shared_transports()
+
+    async def asyncTearDown(self) -> None:
+        clear_scraper_caches()
+        _YMGAL_TOKEN_CACHE.clear()
+        await close_shared_transports()
+
+    async def test_pooled_transport_concurrent_aexit_does_not_kill_inflight_sockets(self) -> None:
+        """
+        真实 TCP HTTP/1.1 并发回归测试（不 mock httpcore）：
+        多个协程共享同一 _PooledAsyncHTTPTransport，快请求先退出 async with 绝不得关闭在途慢请求的 socket。
+        """
+
+        async def _handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw_req = await reader.readuntil(b"\r\n\r\n")
+                first_line = raw_req.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+                path = first_line.split(" ")[1] if len(first_line.split(" ")) >= 2 else "/"
+                if path.startswith("/slow"):
+                    await asyncio.sleep(0.22)
+                    body = f"ok:{path}".encode("utf-8")
+                else:
+                    await asyncio.sleep(0.01)
+                    body = b"ok:/fast"
+                header = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: keep-alive\r\n"
+                    "\r\n"
+                ).encode("ascii")
+                writer.write(header + body)
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        server = await asyncio.start_server(_handle_conn, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+
+        async def _fetch(path: str) -> tuple[str, int, str]:
+            async with build_pooled_async_client(proxy_url="", timeout=5.0) as client:
+                resp = await client.get(f"{base_url}{path}")
+                return path, resp.status_code, resp.text
+
+        try:
+            with patch("backend.core.http_client.get_environment_proxies", return_value={}):
+                results = await asyncio.gather(
+                    _fetch("/fast"),
+                    *[_fetch(f"/slow/{i}") for i in range(6)],
+                )
+            for path, status, text in results:
+                self.assertEqual(status, 200, f"{path} failed with status {status}")
+                self.assertEqual(text, f"ok:{path}")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_pooled_client_inherits_env_proxies_and_supports_socks5_and_normalization(self) -> None:
+        self.assertEqual(normalize_proxy_url(""), "")
+        self.assertEqual(normalize_proxy_url("127.0.0.1:7890"), "http://127.0.0.1:7890")
+        self.assertEqual(normalize_proxy_url("socks://127.0.0.1:7890"), "socks5://127.0.0.1:7890")
+        with self.assertRaises(ValueError):
+            normalize_proxy_url("ftp://127.0.0.1:21")
+
+        # 验证 socks5 代理可正常构造客户端（依赖 socksio）
+        async with build_pooled_async_client(proxy_url="socks5://127.0.0.1:7890") as socks_client:
+            self.assertIsNotNone(socks_client._transport)
+
+        env_proxies = {
+            "http://": "http://127.0.0.1:7890",
+            "https://": "http://127.0.0.1:7890",
+            "all://localhost": None,
+        }
+        with patch("backend.core.http_client.get_environment_proxies", return_value=env_proxies):
+            direct_t = get_shared_transport("")
+            proxy_t = get_shared_transport("http://127.0.0.1:7890")
+            async with build_pooled_async_client(proxy_url="") as c:
+                routed_https = c._transport_for_url(httpx.URL("https://api.vndb.org/kana/vn"))
+                routed_local = c._transport_for_url(httpx.URL("http://localhost:8000/api/health"))
+                self.assertIs(routed_https, proxy_t)
+                self.assertIs(routed_local, direct_t)
+            # 常规退出后挂载的共享代理传输层仍存活
+            self.assertIs(get_shared_transport("http://127.0.0.1:7890"), proxy_t)
+
+    async def test_singleflight_cancel_of_leader_does_not_cancel_second_waiter(self) -> None:
+        cache = AsyncTTLCache(max_size=8, ttl=60.0)
+        fetch_calls = 0
+
+        async def _slow_fetch() -> list[str]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            await asyncio.sleep(0.12)
+            return ["hit"]
+
+        t1 = asyncio.create_task(cache.get_or_fetch("shared-key", _slow_fetch))
+        await asyncio.sleep(0.02)
+        t2 = asyncio.create_task(cache.get_or_fetch("shared-key", _slow_fetch))
+        await asyncio.sleep(0.02)
+
+        # 领跑调用方 t1 取消（模拟用户快速切源断连），t2 必须照常拿到结果
+        t1.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await t1
+
+        res2 = await t2
+        self.assertEqual(res2, ["hit"])
+        self.assertEqual(fetch_calls, 1)
+
+        # 所有等待方均取消时，底层任务应同步取消且不残留 inflight 条目
+        started = asyncio.Event()
+        underlying_cancelled = asyncio.Event()
+
+        async def _hang_fetch() -> list[str]:
+            started.set()
+            try:
+                await asyncio.sleep(10.0)
+                return ["never"]
+            except asyncio.CancelledError:
+                underlying_cancelled.set()
+                raise
+
+        t3 = asyncio.create_task(cache.get_or_fetch("cancel-all-key", _hang_fetch))
+        await started.wait()
+        t3.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await t3
+        await asyncio.wait_for(underlying_cancelled.wait(), timeout=1.0)
+
+    async def test_bangumi_omits_nsfw_when_allowed_and_falls_back_on_v0_empty(self) -> None:
+        captured_payloads: list[dict] = []
+
+        async def _mock_post(_client, url: str, *, json=None, params=None, **_kwargs):
+            captured_payloads.append(dict(json or {}))
+            return httpx.Response(200, request=httpx.Request("POST", url, params=params), json={"data": []})
+
+        async def _mock_get(_client, url: str, *, params=None, **_kwargs):
+            return httpx.Response(
+                200,
+                request=httpx.Request("GET", url, params=params),
+                json={
+                    "list": [
+                        {
+                            "id": 1001,
+                            "name": "WHITE ALBUM2",
+                            "name_cn": "白色相簿2",
+                            "summary": "经典视觉小说",
+                            "images": {"large": "https://lain.bgm.tv/pic/cover/l/wa2.jpg"},
+                        }
+                    ]
+                },
+            )
+
+        with (
+            patch.object(httpx.AsyncClient, "post", new=_mock_post),
+            patch.object(httpx.AsyncClient, "get", new=_mock_get),
+        ):
+            bgm_allow = BangumiScraper(allow_nsfw=True)
+            items = await bgm_allow.search("白色相簿", limit=5)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].title, "白色相簿2")
+            self.assertNotIn("nsfw", captured_payloads[0]["filter"])
+
+            bgm_safe = BangumiScraper(allow_nsfw=False)
+            await bgm_safe.search("白色相簿", limit=5)
+            self.assertIs(captured_payloads[1]["filter"].get("nsfw"), False)
+
+    async def test_ymgal_and_scrapers_surface_real_errors_to_manager(self) -> None:
+        async def _fail_connect(_client, url: str, **_kwargs):
+            raise httpx.ConnectError("connection refused")
+
+        with (
+            patch.object(httpx.AsyncClient, "get", new=_fail_connect),
+            patch.object(httpx.AsyncClient, "post", new=_fail_connect),
+        ):
+            mgr = ScraperManager(
+                scrapers_override={
+                    "vndb": VNDBScraper(),
+                    "bangumi": BangumiScraper(),
+                    "steam": SteamScraper(),
+                    "ymgal": YMGalScraper(),
+                }
+            )
+            res = await mgr.search("白色相簿", limit=8)
+
+        self.assertEqual(res["items"], [])
+        for sid in ("vndb", "bangumi", "steam", "ymgal"):
+            self.assertIn(sid, res["source_errors"])
+            self.assertIn("网络连接失败", res["source_errors"][sid])
+
+    async def test_asset_search_stream_reports_source_errors_when_sources_fail(self) -> None:
+        async def _fake_vndb(_asset_type, _query, _scraper):
+            raise ScraperRequestError("网络连接失败，请检查网络或代理设置")
+
+        async def _fake_generic(_asset_type, _query, _scraper, source_label):
+            if source_label == "YMGal":
+                return [
+                    AssetCandidate(
+                        id="ymgal-ok",
+                        url="https://cdn.ymgal.games/ok.webp",
+                        thumb_url="https://cdn.ymgal.games/ok.webp",
+                        source="YMGal",
+                        title="Sakura no Toki",
+                    )
+                ]
+            return []
+
+        async def _fake_empty(*_args, **_kwargs):
+            return []
+
+        with (
+            patch.object(asset_search_mod, "_fetch_vndb_candidates", new=_fake_vndb),
+            patch.object(asset_search_mod, "_fetch_generic_scraper_image_candidates", new=_fake_generic),
+            patch.object(asset_search_mod, "_fetch_bangumi_candidates", new=_fake_empty),
+            patch.object(asset_search_mod, "_fetch_steam_candidates", new=_fake_empty),
+            patch.object(asset_search_mod, "_fetch_touchgal_candidates", new=_fake_empty),
+            patch.object(asset_search_mod, "_fetch_sgdb_candidates", return_value=([], [])),
+        ):
+            events = []
+            async for ev in asset_search_mod.search_asset_candidates_stream(
+                asset_type="cover",
+                query="サクラノ刻",
+                source="all",
+            ):
+                events.append(ev)
+
+        done_ev = [e for e in events if e["event"] == "done"][-1]["data"]
+        self.assertEqual(done_ev["count"], 1)
+        self.assertIn("vndb", done_ev["source_errors"])
+        self.assertIn("网络连接失败", done_ev["source_errors"]["vndb"])
 
 
 if __name__ == "__main__":

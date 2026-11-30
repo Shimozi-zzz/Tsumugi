@@ -13,8 +13,10 @@ import httpx
 from backend.scrapers.base import (
     BaseScraper,
     ScraperGameDetail,
+    ScraperRequestError,
     ScraperSearchResult,
     clean_scraped_tags,
+    format_scraper_error_zh,
     normalize_external_ids,
     split_entity_names,
 )
@@ -462,17 +464,23 @@ class KungalScraper(BaseScraper):
         preferred = _WORKING_SEARCH_IDX.get(self.base_url, 0)
         ordered_indices = [preferred] + [i for i in range(len(candidate_requests)) if i != preferred]
 
+        any_valid_json = False
+        last_exc: Exception | None = None
+        last_status: int | None = None
+
         async with self._build_client(headers=self._headers()) as client:
             for idx in ordered_indices:
                 url, params = candidate_requests[idx]
                 try:
                     resp = await client.get(url, params=params)
+                    last_status = resp.status_code
                     if resp.status_code != 200:
                         continue
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "json" not in ctype:
                         continue
                     payload = resp.json()
+                    any_valid_json = True
                     raw_items = self._extract_list_from_payload(payload)
                     if raw_items:
                         _WORKING_SEARCH_IDX[self.base_url] = idx
@@ -484,9 +492,24 @@ class KungalScraper(BaseScraper):
                             results.append(parsed)
                         return results
                 except Exception as exc:
-                    logger.debug("Kungal search endpoint %s failed for %r: %s", url, q, exc)
+                    last_exc = exc
+                    logger.debug("Kungal search endpoint %s failed for %r: %r", url, q, exc)
                     continue
 
+        if any_valid_json:
+            return []
+        if last_exc is not None:
+            logger.warning("Kungal search failed for %r: %r", q, last_exc)
+            raise ScraperRequestError(format_scraper_error_zh(last_exc)) from last_exc
+        if last_status in (401, 403):
+            logger.warning("Kungal search blocked (HTTP %s) for %r", last_status, q)
+            raise ScraperRequestError(f"访问受限或触发风控 (HTTP {last_status})")
+        if last_status == 429:
+            logger.warning("Kungal search rate-limited (HTTP 429) for %r", q)
+            raise ScraperRequestError("请求过于频繁，触发限流 (HTTP 429)")
+        if last_status is not None and last_status >= 500:
+            logger.warning("Kungal search upstream error (HTTP %s) for %r", last_status, q)
+            raise ScraperRequestError(f"上游服务异常 (HTTP {last_status})")
         return []
 
     async def get_detail(self, source_id: str) -> ScraperGameDetail | None:

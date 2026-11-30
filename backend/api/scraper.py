@@ -12,7 +12,11 @@ from sqlalchemy.orm import selectinload
 
 from backend.api.settings import DEFAULT_SETTINGS, resolve_bangumi_token
 from backend.core.config import DATA_DIR
-from backend.core.http_client import build_pooled_async_client, get_cached_proxy_url
+from backend.core.http_client import (
+    build_pooled_async_client,
+    get_cached_proxy_url,
+    get_effective_proxy_fingerprint,
+)
 from backend.core.scraper_cache import proxy_image_cache
 from backend.core.scraper_settings import (
     ALL_CREDENTIAL_FIELDS,
@@ -1101,12 +1105,13 @@ async def proxy_music_preview(
         if key in upstream_headers:
             req_headers[key] = upstream_headers[key]
 
-    client = build_pooled_async_client(
-        proxy_url=proxy_url,
-        timeout=httpx.Timeout(15.0, read=60.0),
-        follow_redirects=True,
-    )
+    client: httpx.AsyncClient | None = None
     try:
+        client = build_pooled_async_client(
+            proxy_url=proxy_url,
+            timeout=httpx.Timeout(15.0, read=60.0),
+            follow_redirects=True,
+        )
         req = client.build_request("GET", stream_url, headers=req_headers)
         upstream_resp = await client.send(req, stream=True)
         if upstream_resp.status_code >= 400:
@@ -1116,7 +1121,8 @@ async def proxy_music_preview(
     except HTTPException:
         raise
     except Exception as exc:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
         raise HTTPException(status_code=502, detail=f"音频流代理失败: {exc}")
 
     media_type = upstream_resp.headers.get("content-type") or "audio/mp4"
@@ -1251,7 +1257,8 @@ async def proxy_asset_thumbnail(
         raise HTTPException(status_code=400, detail=str(exc))
 
     proxy_url = await get_cached_proxy_url(db)
-    cache_key = f"{proxy_url}|{cleaned}"
+    proxy_fp = get_effective_proxy_fingerprint(proxy_url)
+    cache_key = f"{proxy_fp}|{cleaned}"
     cached = proxy_image_cache.get(cache_key)
     if cached is not None:
         return Response(
@@ -1274,18 +1281,19 @@ async def proxy_asset_thumbnail(
     content_type = ""
 
     for attempt in range(2):
-        client = build_pooled_async_client(
-            proxy_url=proxy_url,
-            timeout=httpx.Timeout(12.0, read=25.0),
-            follow_redirects=True,
-            fresh_connection=(attempt > 0),
-        )
+        client = None
         upstream_resp = None
         buf = bytearray()
         total_read = 0
         overflow_cache = False
         ait = None
         try:
+            client = build_pooled_async_client(
+                proxy_url=proxy_url,
+                timeout=httpx.Timeout(12.0, read=25.0),
+                follow_redirects=True,
+                fresh_connection=(attempt > 0),
+            )
             req = client.build_request("GET", cleaned, headers=_build_asset_headers(cleaned))
             upstream_resp = await client.send(req, stream=True)
 
@@ -1605,11 +1613,11 @@ async def verify_bangumi_token(
         "Accept": "application/json",
     }
     try:
-        async with httpx.AsyncClient(
+        async with build_pooled_async_client(
+            proxy_url=proxy_url,
             headers=headers,
             timeout=httpx.Timeout(12.0),
             follow_redirects=True,
-            proxy=proxy_url or None,
         ) as client:
             resp = await client.get(f"{BGM_BASE_URL}/v0/me")
     except Exception as exc:
