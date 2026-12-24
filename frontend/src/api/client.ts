@@ -622,6 +622,7 @@ export const scraperApi = {
       ymgal_client_secret: string
       kungal_base_url: string
       kungal_token: string
+      miogal_base_url: string
       bangumi_token: string
       touchgal_api_key: string
       steamgriddb_api_key: string

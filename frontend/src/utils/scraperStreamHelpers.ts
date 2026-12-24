@@ -8,12 +8,13 @@ import type {
 const ENRICH_ZH_PRIORITY: Record<string, number> = {
   ymgal: 0,
   kungal: 1,
-  touchgal: 2,
-  bangumi: 3,
-  steam: 4,
-  vndb: 5,
-  dlsite: 6,
-  igdb: 7,
+  miogal: 2,
+  touchgal: 3,
+  bangumi: 4,
+  steam: 5,
+  vndb: 6,
+  dlsite: 7,
+  igdb: 8,
 }
 
 export function searchCardKey(
@@ -59,6 +60,8 @@ export function detectDirectScraperHint(rawInput: string): { sourceLabel: string
   if (!raw) return null
   let m = raw.match(/kungal\.(?:com|org)\/(?:[^/]+\/)?galgame\/(\d+)/i)
   if (m) return { sourceLabel: 'Kungal', id: `#${m[1]}` }
+  m = raw.match(/(?:www\.)?gal\.games\/games\/(\d+)(?:[/?#]|$)/i) || raw.match(/^(?:miogal|mio|galgames)[:/#\s-]?(?:games\/)?(\d+)$/i)
+  if (m) return { sourceLabel: 'MioGal', id: `#${m[1]}` }
   m = raw.match(/touchgal\.(?:io|top|us)\/(?:galgame\/|patch\/)?([a-zA-Z0-9_-]{4,})/i)
   if (m && !['search', 'login', 'register', 'about', 'api', 'home'].includes(m[1].toLowerCase())) {
     return { sourceLabel: 'TouchGal', id: m[1] }

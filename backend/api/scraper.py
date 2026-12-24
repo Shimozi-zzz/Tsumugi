@@ -290,6 +290,7 @@ async def _load_scraper_context(
     api_keys["ymgal_client_secret"] = str(scraper_cfg.get("ymgal_client_secret") or "")
     api_keys["kungal_base_url"] = str(scraper_cfg.get("kungal_base_url") or "")
     api_keys["kungal_token"] = str(scraper_cfg.get("kungal_token") or "")
+    api_keys["miogal_base_url"] = str(scraper_cfg.get("miogal_base_url") or "")
     api_keys["igdb_client_id"] = str(scraper_cfg.get("igdb_client_id") or "")
     api_keys["igdb_client_secret"] = str(scraper_cfg.get("igdb_client_secret") or "")
     cfg["api_keys"] = api_keys
@@ -474,7 +475,7 @@ async def search_metadata(
     ),
     source: str | None = Query(
         None,
-        description="向后兼容单源参数: aggregated / ymgal / kungal / dlsite / vndb / bangumi / bgm / steam / igdb / sgdb / tgal",
+        description="向后兼容单源参数: aggregated / ymgal / kungal / miogal / dlsite / vndb / bangumi / bgm / steam / igdb / sgdb / tgal",
     ),
     limit: int = Query(15, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
@@ -1149,7 +1150,7 @@ async def search_single_asset_candidates(
     q: str = Query("", description="检索关键词"),
     source: str = Query(
         "all",
-        description="数据源: auto / all / steamgriddb / ymgal / kungal / touchgal / vndb / bangumi / dlsite / steam / igdb / bilibili / youtube / video",
+        description="数据源: auto / all / steamgriddb / ymgal / kungal / miogal / touchgal / vndb / bangumi / dlsite / steam / igdb / bilibili / youtube / video",
     ),
     steam_appid: str = Query("", description="可选：已知 Steam AppID，用于优先拉取官方 PV"),
     alt_title: str = Query("", description="可选：游戏原名或中文名，辅助精确匹配与相关性过滤"),
@@ -1188,7 +1189,7 @@ async def search_single_asset_candidates_stream(
     q: str = Query("", description="检索关键词"),
     source: str = Query(
         "all",
-        description="数据源: auto / all / steamgriddb / ymgal / kungal / touchgal / vndb / bangumi / dlsite / steam / igdb / bilibili / youtube / video",
+        description="数据源: auto / all / steamgriddb / ymgal / kungal / miogal / touchgal / vndb / bangumi / dlsite / steam / igdb / bilibili / youtube / video",
     ),
     steam_appid: str = Query("", description="可选：已知 Steam AppID，用于优先拉取官方 PV"),
     alt_title: str = Query("", description="可选：游戏原名或中文名，辅助精确匹配与相关性过滤"),
@@ -1655,10 +1656,10 @@ async def verify_bangumi_token(
 async def search_single_source_metadata(
     q: str = Query(..., min_length=1, description="检索关键词"),
     source: Literal[
-        "ymgal", "kungal", "dlsite", "bangumi", "vndb", "steam", "igdb", "touchgal"
+        "ymgal", "kungal", "miogal", "dlsite", "bangumi", "vndb", "steam", "igdb", "touchgal"
     ] = Query(
         ...,
-        description="单一数据源: ymgal / kungal / dlsite / bangumi / vndb / steam / igdb / touchgal",
+        description="单一数据源: ymgal / kungal / miogal / dlsite / bangumi / vndb / steam / igdb / touchgal",
     ),
     limit: int = Query(10, ge=1, le=20),
     db: AsyncSession = Depends(get_db),
@@ -1696,10 +1697,10 @@ async def search_single_source_metadata(
 @router.get("/metadata/detail")
 async def get_single_source_metadata_detail(
     source: Literal[
-        "ymgal", "kungal", "dlsite", "bangumi", "vndb", "steam", "igdb", "touchgal"
+        "ymgal", "kungal", "miogal", "dlsite", "bangumi", "vndb", "steam", "igdb", "touchgal"
     ] = Query(
         ...,
-        description="单一数据源: ymgal / kungal / dlsite / bangumi / vndb / steam / igdb / touchgal",
+        description="单一数据源: ymgal / kungal / miogal / dlsite / bangumi / vndb / steam / igdb / touchgal",
     ),
     external_id: str = Query(..., min_length=1, description="该数据源的条目唯一 ID"),
     db: AsyncSession = Depends(get_db),

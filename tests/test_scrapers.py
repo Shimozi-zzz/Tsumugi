@@ -29,6 +29,12 @@ from backend.scrapers.base import (
 from backend.scrapers.dlsite import DLsiteScraper
 from backend.scrapers.igdb import IGDBScraper
 from backend.scrapers.kungal import KungalScraper
+from backend.scrapers.miogal import (
+    DEFAULT_MIOGAL_API_BASE_URL,
+    MIOGAL_ACCEPT_HEADER,
+    MioGalScraper,
+    resolve_miogal_endpoints,
+)
 from backend.scrapers.manager import (
     ScraperManager,
     is_derivative_title,
@@ -107,6 +113,21 @@ class DirectIdRegexTestCase(unittest.TestCase):
         # 自定义域名支持
         custom = KungalScraper(base_url="https://gal.example.org")
         self.assertEqual(custom.parse_direct_id("https://gal.example.org/galgame/42"), "42")
+
+    def test_miogal_direct_id_parsing(self) -> None:
+        scraper = MioGalScraper()
+        self.assertTrue(scraper.supports_direct_id("https://gal.games/games/11139"))
+        self.assertEqual(scraper.parse_direct_id("https://gal.games/games/11139"), "11139")
+        self.assertEqual(scraper.parse_direct_id("https://www.gal.games/games/11101?tab=files"), "11101")
+        self.assertEqual(scraper.parse_direct_id("miogal:12208"), "12208")
+        self.assertEqual(scraper.parse_direct_id("mio:16142"), "16142")
+        self.assertEqual(scraper.parse_direct_id("galgames/13151"), "13151")
+        self.assertEqual(self.manager.detect_direct_id("https://gal.games/games/11139"), ("miogal", "11139"))
+        self.assertIsNone(scraper.parse_direct_id("11139"))
+
+        # 自定义镜像域名支持
+        custom = MioGalScraper(base_url="https://mirror.example.org")
+        self.assertEqual(custom.parse_direct_id("https://mirror.example.org/games/8899"), "8899")
 
     def test_ymgal_direct_id_parsing(self) -> None:
         scraper = YMGalScraper()
@@ -939,6 +960,231 @@ class TouchGalDeveloperApiV1TestCase(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"HTTP {status_code}", res_err["detail"])
             self.assertIn("tgal_live_<id>-<secret>", res_err["detail"])
             self.assertIn("-", res_err["detail"])
+
+
+class MioGalScraperTestCase(unittest.IsolatedAsyncioTestCase):
+    """6. MioGal 澪 Galgame JSON:API v1 刮削器解析、重排与兜底测试"""
+
+    def test_endpoint_resolution_and_settings_persistence(self) -> None:
+        self.assertEqual(
+            resolve_miogal_endpoints("https://gal.games"),
+            ("https://gal.games", "https://api.gal.games/v1"),
+        )
+        self.assertEqual(
+            resolve_miogal_endpoints("https://api.gal.games/v1"),
+            ("https://gal.games", "https://api.gal.games/v1"),
+        )
+        self.assertEqual(
+            resolve_miogal_endpoints("https://mirror.example.org"),
+            ("https://mirror.example.org", "https://api.mirror.example.org/v1"),
+        )
+        self.assertEqual(
+            resolve_miogal_endpoints("http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080/v1"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "settings.json"
+            saved = save_scraper_settings(
+                {"miogal_base_url": "https://mirror.gal.test/", "enabled_sources": {"miogal": False}},
+                path=fp,
+            )
+            self.assertEqual(saved["miogal_base_url"], "https://mirror.gal.test")
+            self.assertFalse(saved["enabled_sources"]["miogal"])
+            loaded = load_scraper_settings(path=fp)
+            self.assertEqual(loaded["miogal_base_url"], "https://mirror.gal.test")
+            self.assertFalse(loaded["enabled_sources"]["miogal"])
+
+    async def test_search_reranks_title_over_content_and_parses_detail_previews(self) -> None:
+        captured: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+        async def _mock_get(self_client, url: str, *, params=None, headers=None, **_kwargs):
+            merged_hdrs = {**dict(self_client.headers), **dict(headers or {})}
+            captured.append((str(url), dict(params or {}), merged_hdrs))
+            req = httpx.Request("GET", url, params=params)
+            if url == f"{DEFAULT_MIOGAL_API_BASE_URL}/games":
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "data": [
+                            {
+                                "type": "games",
+                                "id": "99999",
+                                "attributes": {
+                                    "id": 99999,
+                                    "chineseName": "无关作品",
+                                    "originalTitle": "Unrelated",
+                                    "summary": "正文里提到了 CLANNAD…",
+                                    "contentRating": "r18",
+                                    "coverUrl": "https://l.iij.li/u640/w640/u.webp@webp",
+                                    "tags": [{"id": 1, "name": "剧情"}],
+                                    "organizations": [{"id": 1, "name": "OtherDev", "roles": ["developer"]}],
+                                    "releaseDate": "2026-01-01",
+                                    "matchedFields": ["content"],
+                                },
+                            },
+                            {
+                                "type": "games",
+                                "id": "12208",
+                                "attributes": {
+                                    "id": 12208,
+                                    "chineseName": "CLANNAD - 被光守望着的坡道",
+                                    "originalTitle": "CLANNAD -クラナド- 光見守る坂道で",
+                                    "summary": "外传作品摘要…",
+                                    "contentRating": "r18",
+                                    "coverUrl": "https://l.iij.li/fd640/w640/fd.webp@webp",
+                                    "tags": [{"id": 140, "name": "无色情内容"}, {"id": 539, "name": "家庭"}],
+                                    "organizations": [{"id": 149, "name": "Key", "roles": ["developer"]}],
+                                    "releaseDate": "2008-01-08",
+                                    "matchedFields": ["title", "content"],
+                                },
+                            },
+                            {
+                                "type": "games",
+                                "id": "11139",
+                                "attributes": {
+                                    "id": 11139,
+                                    "chineseName": "CLANNAD | 克兰纳德",
+                                    "originalTitle": "クラナド",
+                                    "summary": "季节是春天…",
+                                    "contentRating": "all_ages",
+                                    "coverUrl": "https://l.iij.li/c640/w640/cl.webp@webp",
+                                    "coverSrcSet": "https://l.iij.li/c480/w480/cl.webp@webp 480w, https://l.iij.li/c1280/w1280/cl.webp@webp 1280w",
+                                    "tags": [{"id": 539, "name": "家庭"}],
+                                    "organizations": [
+                                        {"id": 149, "name": "Key", "roles": ["developer"]},
+                                        {"id": 816, "name": "NEC Interchannel", "roles": ["publisher"]},
+                                    ],
+                                    "releaseDate": "2004-04-28",
+                                    "matchedFields": ["title", "content"],
+                                },
+                            },
+                        ]
+                    },
+                )
+            if url == f"{DEFAULT_MIOGAL_API_BASE_URL}/games/11139":
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "data": {
+                            "type": "games",
+                            "id": "11139",
+                            "attributes": {
+                                "id": 11139,
+                                "chineseName": "CLANNAD | 克兰纳德",
+                                "originalTitle": "クラナド",
+                                "aliases": ["CLANNAD", "团子大家族", "小镇家族"],
+                                "content": "完整中文剧情简介，描写家族的温暖。",
+                                "contentRating": "all_ages",
+                                "releaseDate": "2004-04-28",
+                                "coverUrl": "https://l.iij.li/c640/w640/cl.webp@webp",
+                                "coverSrcSet": "https://l.iij.li/c640/w640/cl.webp@webp 640w, https://l.iij.li/c1280/w1280/cl.webp@webp 1280w",
+                                "organizations": [
+                                    {"organization": {"id": 149, "name": "Key"}, "roles": ["developer"]},
+                                    {"organization": {"id": 816, "name": "NEC Interchannel"}, "roles": ["publisher"]},
+                                ],
+                                "tags": [
+                                    {"id": 1, "name": "角色特质", "category": {"key": "character"}},
+                                    {"id": 2, "name": "奇幻世界", "category": {"key": "theme"}},
+                                    {"id": 3, "name": "感人剧情", "category": {"key": "plot"}},
+                                ],
+                                "previews": [
+                                    {
+                                        "id": "p2",
+                                        "imageWidth": 1280,
+                                        "imageHeight": 720,
+                                        "url": "https://l.iij.li/p2-640/w640/p2.webp@webp",
+                                        "srcSet": "https://l.iij.li/p2-1280/w1280/p2.webp@webp 1280w",
+                                        "sortOrder": 1,
+                                    },
+                                    {
+                                        "id": "p1",
+                                        "imageWidth": 600,
+                                        "imageHeight": 900,
+                                        "url": "https://l.iij.li/p1-640/w640/p1.webp@webp",
+                                        "srcSet": "https://l.iij.li/p1-960/w960/p1.webp@webp 960w",
+                                        "sortOrder": 0,
+                                    },
+                                ],
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(404, request=req, json={"status": 404})
+
+        scraper = MioGalScraper()
+        with patch.object(httpx.AsyncClient, "get", new=_mock_get):
+            results = await scraper.search("CLANNAD", limit=5)
+            detail = await scraper.get_detail("11139")
+            missing = await scraper.get_detail("99999999")
+
+        # 精确标题命中 11139 置顶，外传次之，正文误匹配 99999 垫底
+        self.assertEqual([r.source_id for r in results], ["11139", "12208", "99999"])
+        self.assertEqual(results[0].title, "CLANNAD")
+        self.assertIn("克兰纳德", results[0].aliases)
+        self.assertEqual(results[0].original_title, "クラナド")
+        self.assertEqual(results[0].developers, ["Key"])
+        self.assertEqual(results[0].publishers, ["NEC Interchannel"])
+        self.assertEqual(results[0].cover_url, "https://l.iij.li/c1280/w1280/cl.webp@webp")
+        # 12208 明确携带「无色情内容」且无 adult 标签，应修正为非 NSFW
+        self.assertFalse(results[1].is_nsfw)
+        self.assertTrue(results[2].is_nsfw)
+
+        # 校验必须发送 JSON:API Accept 头
+        self.assertEqual(captured[0][2].get("accept"), MIOGAL_ACCEPT_HEADER)
+
+        # 校验详情：完整简介、别名、主题标签优先、高清预览图与横屏背景
+        self.assertIsNotNone(detail)
+        assert detail is not None
+        self.assertEqual(detail.description, "完整中文剧情简介，描写家族的温暖。")
+        self.assertIn("团子大家族", detail.aliases)
+        self.assertEqual(detail.tags[:2], ["奇幻世界", "感人剧情"])
+        self.assertEqual(detail.background_url, "https://l.iij.li/p2-1280/w1280/p2.webp@webp")
+        self.assertEqual(
+            detail.screenshots,
+            [
+                "https://l.iij.li/p1-960/w960/p1.webp@webp",
+                "https://l.iij.li/p2-1280/w1280/p2.webp@webp",
+            ],
+        )
+        self.assertIsNone(missing)
+
+        # allow_nsfw=False 时自动过滤 R18 搜索结果
+        sfw_scraper = MioGalScraper(allow_nsfw=False)
+        with patch.object(httpx.AsyncClient, "get", new=_mock_get):
+            sfw_results = await sfw_scraper.search("CLANNAD", limit=5)
+        self.assertEqual([r.source_id for r in sfw_results], ["11139", "12208"])
+
+    async def test_detail_html_jsonld_fallback_and_connectivity_probe(self) -> None:
+        async def _mock_fallback(self_client, url: str, *, params=None, headers=None, **_kwargs):
+            req = httpx.Request("GET", url, params=params)
+            if url.startswith(DEFAULT_MIOGAL_API_BASE_URL):
+                return httpx.Response(502, request=req, text="Bad Gateway")
+            return httpx.Response(
+                200,
+                request=req,
+                text=(
+                    '<html><head><script type="application/ld+json">'
+                    '{"@type":"VideoGame","name":"亚托莉 -我挚爱的时光-","description":"沉入海底的世界",'
+                    '"image":"https://l.iij.li/atri/w1280/atri.webp@webp","datePublished":"2020-06-19","contentRating":"全年龄"}'
+                    "</script></head></html>"
+                ),
+            )
+
+        scraper = MioGalScraper()
+        with patch.object(httpx.AsyncClient, "get", new=_mock_fallback):
+            det = await scraper.get_detail("11138")
+            probe_err = await scraper.test_connection(timeout=4.0)
+
+        self.assertIsNotNone(det)
+        assert det is not None
+        self.assertEqual(det.title, "亚托莉 -我挚爱的时光-")
+        self.assertEqual(det.release_date, "2020-06-19")
+        self.assertFalse(det.is_nsfw)
+        self.assertFalse(probe_err["ok"])
+        self.assertIn("502", probe_err["detail"])
 
 
 if __name__ == "__main__":

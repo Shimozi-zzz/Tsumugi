@@ -60,6 +60,7 @@ const SOURCE_TABS = computed<{ key: MetadataSourceKey; label: string }[]>(() => 
   const tabs: { key: MetadataSourceKey; label: string }[] = [
     { key: 'ymgal', label: 'YMGal' },
     { key: 'kungal', label: 'Kungal' },
+    { key: 'miogal', label: 'MioGal' },
     { key: 'touchgal', label: 'TouchGal' },
     { key: 'vndb', label: 'VNDB' },
     { key: 'bangumi', label: 'Bangumi' },

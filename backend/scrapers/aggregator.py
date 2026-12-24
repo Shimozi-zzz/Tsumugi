@@ -215,7 +215,7 @@ class MetadataAggregator:
         ids = normalize_external_ids(external_ids)
         resolved: dict[str, ScrapedGameItem] = {}
 
-        core_candidates = ("ymgal", "kungal", "vndb", "bangumi", "dlsite", "steam", "igdb")
+        core_candidates = ("ymgal", "kungal", "miogal", "vndb", "bangumi", "dlsite", "steam", "igdb")
         core_sources = [s for s in core_candidates if self.manager.is_source_available(s)]
         if preferred_source:
             pref = canonicalize_source_name(preferred_source)
@@ -255,7 +255,7 @@ class MetadataAggregator:
         primary: ScrapedGameItem | None = None
         anchor_order = (
             [canonicalize_source_name(preferred_source)] if preferred_source else []
-        ) + ["ymgal", "vndb", "bangumi", "kungal", "dlsite", "steam", "igdb"]
+        ) + ["ymgal", "vndb", "bangumi", "kungal", "miogal", "dlsite", "steam", "igdb"]
         for anchor_src in anchor_order:
             if anchor_src in resolved:
                 primary = resolved[anchor_src]
@@ -289,6 +289,7 @@ class MetadataAggregator:
                         "bangumi",
                         "ymgal",
                         "kungal",
+                        "miogal",
                         "dlsite",
                     )
                 ):
@@ -341,6 +342,7 @@ class MetadataAggregator:
                         "bangumi",
                         "ymgal",
                         "kungal",
+                        "miogal",
                         "dlsite",
                     )
                 ):
@@ -444,6 +446,7 @@ class MetadataAggregator:
     def merge_items(sources: dict[str, ScrapedGameItem]) -> ScrapedGameItem:
         ymgal = sources.get("ymgal")
         kungal = sources.get("kungal")
+        miogal = sources.get("miogal")
         bgm = sources.get("bangumi") or sources.get("bgm")
         vndb = sources.get("vndb")
         dlsite = sources.get("dlsite")
@@ -452,10 +455,10 @@ class MetadataAggregator:
         sgdb = sources.get("steamgriddb") or sources.get("sgdb")
         tgal = sources.get("touchgal") or sources.get("tgal")
 
-        # 1. 中文标题优先：YMGal / Bangumi / Kungal / TouchGal > Steam > VNDB > DLsite > IGDB
+        # 1. 中文标题优先：YMGal / Bangumi / Kungal / MioGal / TouchGal > Steam > VNDB > DLsite > IGDB
         title_candidates = [
             it.title
-            for it in (ymgal, bgm, kungal, tgal, steam, vndb, dlsite, igdb, sgdb)
+            for it in (ymgal, bgm, kungal, miogal, tgal, steam, vndb, dlsite, igdb, sgdb)
             if it and it.title
         ]
         zh_titles = [t for t in title_candidates if has_chinese(t)]
@@ -464,17 +467,17 @@ class MetadataAggregator:
         # 2. 原文副标题
         sub_candidates = [
             cand
-            for it in (vndb, ymgal, bgm, kungal, dlsite, steam, igdb, tgal)
+            for it in (vndb, ymgal, bgm, kungal, miogal, dlsite, steam, igdb, tgal)
             if it
             for cand in (it.sub_title, it.title)
             if cand and normalize_search_text(cand) != normalize_search_text(title)
         ]
         sub_title = sub_candidates[0] if sub_candidates else ""
 
-        # 3. 中文剧情简介优先：YMGal / Kungal / Bangumi / TouchGal > Steam > DLsite > VNDB > IGDB
+        # 3. 中文剧情简介优先：YMGal / Kungal / Bangumi / MioGal / TouchGal > Steam > DLsite > VNDB > IGDB
         synopsis_candidates = [
             it.synopsis
-            for it in (ymgal, kungal, bgm, tgal, steam, dlsite, vndb, igdb)
+            for it in (ymgal, kungal, bgm, miogal, tgal, steam, dlsite, vndb, igdb)
             if it and it.synopsis
         ]
         zh_synopses = [s for s in synopsis_candidates if has_chinese(s)]
@@ -484,7 +487,7 @@ class MetadataAggregator:
         developer = next(
             (
                 it.developer
-                for it in (vndb, ymgal, dlsite, bgm, kungal, steam, igdb, tgal)
+                for it in (vndb, ymgal, dlsite, bgm, kungal, miogal, steam, igdb, tgal)
                 if it and it.developer
             ),
             "",
@@ -492,7 +495,7 @@ class MetadataAggregator:
         publisher = next(
             (
                 it.publisher
-                for it in (bgm, steam, igdb, ymgal, kungal, tgal, vndb)
+                for it in (bgm, steam, igdb, ymgal, kungal, miogal, tgal, vndb)
                 if it and it.publisher
             ),
             "",
@@ -500,7 +503,7 @@ class MetadataAggregator:
         release_date = next(
             (
                 it.release_date
-                for it in (vndb, ymgal, dlsite, bgm, kungal, steam, igdb, tgal)
+                for it in (vndb, ymgal, dlsite, bgm, kungal, miogal, steam, igdb, tgal)
                 if it and it.release_date
             ),
             "",
@@ -508,7 +511,7 @@ class MetadataAggregator:
 
         # 5. 标签合并与清洗
         raw_merged_tags: list[str] = []
-        for it in (ymgal, bgm, vndb, dlsite, kungal, steam, igdb, tgal):
+        for it in (ymgal, bgm, vndb, dlsite, kungal, miogal, steam, igdb, tgal):
             if it:
                 raw_merged_tags.extend(it.tags)
         tags = clean_scraped_tags(
@@ -525,7 +528,7 @@ class MetadataAggregator:
         hero_bg_url = next(
             (
                 it.hero_bg_url
-                for it in (sgdb, steam, igdb, kungal, vndb, dlsite, tgal)
+                for it in (sgdb, steam, igdb, miogal, kungal, vndb, dlsite, tgal)
                 if it and it.hero_bg_url
             ),
             "",
@@ -533,7 +536,7 @@ class MetadataAggregator:
         cover_url = next(
             (
                 it.cover_url
-                for it in (sgdb, ymgal, bgm, vndb, dlsite, kungal, steam, igdb, tgal)
+                for it in (sgdb, ymgal, bgm, vndb, miogal, dlsite, kungal, steam, igdb, tgal)
                 if it and it.cover_url
             ),
             "",
@@ -545,7 +548,7 @@ class MetadataAggregator:
 
         screenshots: list[str] = []
         seen_ss: set[str] = set()
-        for it in (steam, igdb, vndb, dlsite, kungal, tgal):
+        for it in (steam, igdb, vndb, miogal, dlsite, kungal, tgal):
             if not it:
                 continue
             for ss in it.screenshots:
@@ -583,6 +586,7 @@ class MetadataAggregator:
                 or norm_ext.get("steam")
                 or norm_ext.get("dlsite")
                 or norm_ext.get("kungal")
+                or norm_ext.get("miogal")
                 or ""
             )
 

@@ -42,6 +42,7 @@ const localMode = ref<'single' | 'batch'>(store.importInitialLocalMode || 'singl
 const SOURCE_LABELS: Record<string, string> = {
   ymgal: 'YMGal',
   kungal: 'Kungal',
+  miogal: 'MioGal',
   vndb: 'VNDB',
   bangumi: 'Bangumi',
   bgm: 'Bangumi',
@@ -63,7 +64,7 @@ const igdbConfigured = ref(Boolean(store.settings.scraper_settings?.source_statu
 // 单行数据源切换胶囊：首位「综合推荐」+ 右侧各单源（含 TouchGal，已配置 IGDB 凭证时动态追加）
 const sourceFilterChips = computed<{ id: string; label: string }[]>(() => {
   const statusMap = new Map(availableSources.value.map((s) => [s.id, s]))
-  const baseIds = ['ymgal', 'kungal', 'touchgal', 'vndb', 'bangumi', 'dlsite', 'steam']
+  const baseIds = ['ymgal', 'kungal', 'miogal', 'touchgal', 'vndb', 'bangumi', 'dlsite', 'steam']
   if (igdbConfigured.value) {
     baseIds.push('igdb')
   }
@@ -629,6 +630,7 @@ function sourceBadgeClass(src?: string): string {
   const key = (src || '').trim().toLowerCase()
   if (key === 'ymgal') return 'badge-ymgal'
   if (key === 'kungal') return 'badge-kungal'
+  if (key === 'miogal' || key === 'mio' || key === 'galgames') return 'badge-miogal'
   if (key === 'touchgal' || key === 'tgal') return 'badge-touchgal'
   if (key === 'dlsite') return 'badge-dlsite'
   if (key === 'vndb') return 'badge-vndb'
@@ -2377,6 +2379,11 @@ async function pickForLocal(target: 'exe' | 'save' | 'ss' | 'scan' | 'draft_exe'
 
 .badge-kungal {
   background: rgba(14, 165, 233, 0.88);
+  color: #ffffff;
+}
+
+.badge-miogal {
+  background: rgba(99, 102, 241, 0.9);
   color: #ffffff;
 }
 

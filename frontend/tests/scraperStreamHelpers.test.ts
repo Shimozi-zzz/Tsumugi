@@ -93,6 +93,14 @@ test('detectDirectScraperHint parses supported URLs and IDs', () => {
     sourceLabel: 'Kungal',
     id: '#42',
   })
+  assert.deepEqual(detectDirectScraperHint('https://gal.games/games/11139'), {
+    sourceLabel: 'MioGal',
+    id: '#11139',
+  })
+  assert.deepEqual(detectDirectScraperHint('miogal:12208'), {
+    sourceLabel: 'MioGal',
+    id: '#12208',
+  })
   assert.equal(detectDirectScraperHint('Summer Pockets'), null)
 })
 

@@ -430,6 +430,7 @@ class ScraperSettingsUpdateRequest(BaseModel):
     ymgal_client_secret: str | None = None
     kungal_base_url: str | None = None
     kungal_token: str | None = None
+    miogal_base_url: str | None = None
     bangumi_token: str | None = None
     touchgal_api_key: str | None = None
     steamgriddb_api_key: str | None = None
@@ -445,6 +446,7 @@ class ScraperTestRequest(BaseModel):
     ymgal_client_secret: str | None = None
     kungal_base_url: str | None = None
     kungal_token: str | None = None
+    miogal_base_url: str | None = None
     bangumi_token: str | None = None
     touchgal_api_key: str | None = None
     steamgriddb_api_key: str | None = None

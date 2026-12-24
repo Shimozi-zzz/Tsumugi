@@ -28,10 +28,12 @@ def sanitize_touchgal_token(raw: str | None) -> str:
     return cleaned
 
 DEFAULT_KUNGAL_BASE_URL = "https://www.kungal.com"
+DEFAULT_MIOGAL_BASE_URL = "https://gal.games"
 
 FREE_SCRAPER_IDS: tuple[str, ...] = (
     "ymgal",
     "kungal",
+    "miogal",
     "dlsite",
     "vndb",
     "bangumi",
@@ -62,6 +64,7 @@ ALL_CREDENTIAL_FIELDS: tuple[str, ...] = (
     "ymgal_client_secret",
     "kungal_base_url",
     "kungal_token",
+    "miogal_base_url",
     "bangumi_token",
     "touchgal_api_key",
     "steamgriddb_api_key",
@@ -74,6 +77,7 @@ _ENV_FALLBACK_MAP: dict[str, str] = {
     "ymgal_client_secret": "YMGAL_CLIENT_SECRET",
     "kungal_base_url": "KUNGAL_BASE_URL",
     "kungal_token": "KUNGAL_TOKEN",
+    "miogal_base_url": "MIOGAL_BASE_URL",
     "bangumi_token": "BANGUMI_TOKEN",
     "touchgal_api_key": "TOUCHGAL_API_KEY",
     "steamgriddb_api_key": "STEAMGRIDDB_API_KEY",
@@ -89,6 +93,7 @@ def default_scraper_settings() -> dict[str, Any]:
         "enabled_sources": {
             "ymgal": True,
             "kungal": True,
+            "miogal": True,
             "dlsite": True,
             "vndb": True,
             "bangumi": True,
@@ -101,6 +106,7 @@ def default_scraper_settings() -> dict[str, Any]:
         "ymgal_client_secret": "",
         "kungal_base_url": DEFAULT_KUNGAL_BASE_URL,
         "kungal_token": "",
+        "miogal_base_url": DEFAULT_MIOGAL_BASE_URL,
         "bangumi_token": "",
         "touchgal_api_key": "",
         "steamgriddb_api_key": "",
@@ -206,6 +212,8 @@ def load_scraper_settings(
 
         if field == "kungal_base_url" and not val:
             val = DEFAULT_KUNGAL_BASE_URL
+        elif field == "miogal_base_url" and not val:
+            val = DEFAULT_MIOGAL_BASE_URL
         elif field == "touchgal_api_key":
             val = sanitize_touchgal_token(val)
         result[field] = val
@@ -237,7 +245,12 @@ def save_scraper_settings(
 
     for field in ALL_CREDENTIAL_FIELDS:
         if field in clear_fields:
-            current[field] = DEFAULT_KUNGAL_BASE_URL if field == "kungal_base_url" else ""
+            if field == "kungal_base_url":
+                current[field] = DEFAULT_KUNGAL_BASE_URL
+            elif field == "miogal_base_url":
+                current[field] = DEFAULT_MIOGAL_BASE_URL
+            else:
+                current[field] = ""
             continue
         if field not in updates:
             continue
@@ -250,6 +263,8 @@ def save_scraper_settings(
             continue
         if field == "kungal_base_url":
             current[field] = val.rstrip("/") if val else DEFAULT_KUNGAL_BASE_URL
+        elif field == "miogal_base_url":
+            current[field] = val.rstrip("/") if val else DEFAULT_MIOGAL_BASE_URL
         elif field == "touchgal_api_key":
             current[field] = sanitize_touchgal_token(val)
         else:
@@ -285,6 +300,7 @@ def mask_scraper_settings_for_client(settings: dict[str, Any]) -> dict[str, Any]
         "ymgal_client_secret": mask_secret(str(settings.get("ymgal_client_secret") or "")),
         "kungal_base_url": str(settings.get("kungal_base_url") or DEFAULT_KUNGAL_BASE_URL),
         "kungal_token": mask_secret(str(settings.get("kungal_token") or "")),
+        "miogal_base_url": str(settings.get("miogal_base_url") or DEFAULT_MIOGAL_BASE_URL),
         "bangumi_token": mask_secret(str(settings.get("bangumi_token") or "")),
         "touchgal_api_key": mask_secret(str(settings.get("touchgal_api_key") or "")),
         "steamgriddb_api_key": mask_secret(str(settings.get("steamgriddb_api_key") or "")),

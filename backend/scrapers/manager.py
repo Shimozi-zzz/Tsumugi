@@ -14,6 +14,7 @@ from backend.core.scraper_cache import detail_cache, search_cache
 from backend.core.scraper_settings import (
     ALL_MANAGED_SCRAPER_IDS,
     DEFAULT_KUNGAL_BASE_URL,
+    DEFAULT_MIOGAL_BASE_URL,
     FREE_SCRAPER_IDS,
     KEY_SCRAPER_IDS,
     default_scraper_settings,
@@ -34,6 +35,7 @@ from backend.scrapers.base import (
 from backend.scrapers.dlsite import DLsiteScraper
 from backend.scrapers.igdb import IGDBScraper
 from backend.scrapers.kungal import KungalScraper
+from backend.scrapers.miogal import MioGalScraper
 from backend.scrapers.steam import SteamScraper
 from backend.scrapers.steamgriddb import SteamGridDBScraper
 from backend.scrapers.touchgal import TouchGalScraper
@@ -46,14 +48,15 @@ DEFAULT_PER_SOURCE_TIMEOUT = 8.0
 
 # 场景预设并发优先级
 CATEGORY_PRESETS: dict[str, tuple[str, ...]] = {
-    "all": ("ymgal", "kungal", "touchgal", "vndb", "bangumi", "dlsite", "steam", "igdb"),
-    "galgame": ("ymgal", "kungal", "touchgal", "vndb", "bangumi", "dlsite"),
+    "all": ("ymgal", "kungal", "miogal", "touchgal", "vndb", "bangumi", "dlsite", "steam", "igdb"),
+    "galgame": ("ymgal", "kungal", "miogal", "touchgal", "vndb", "bangumi", "dlsite"),
     "general": ("steam", "igdb", "bangumi"),
 }
 
 # 直查检测顺序：特定域名/前缀优先，纯数字 AppID (steam) 放在最后
 DIRECT_ID_CHECK_ORDER: tuple[str, ...] = (
     "kungal",
+    "miogal",
     "ymgal",
     "dlsite",
     "vndb",
@@ -104,6 +107,15 @@ SCRAPER_METADATA_CATALOG: dict[str, dict[str, Any]] = {
         "categories": ["galgame"],
         "doc_url": "https://www.kungal.com",
         "doc_hint": "默认使用 kungal.com，可配置自定义地址或访问 Token。",
+    },
+    "miogal": {
+        "name": "MioGal 澪 Galgame",
+        "short_name": "MioGal",
+        "description": "中文 Galgame 资源元数据库，支持 gal.games/games/{id} 直查、高清竖版封面与游戏截图",
+        "requires_key": False,
+        "categories": ["galgame"],
+        "doc_url": "https://gal.games/games",
+        "doc_hint": "免 Key，默认使用 gal.games，可配置自定义镜像地址。",
     },
     "dlsite": {
         "name": "DLsite",
@@ -488,6 +500,12 @@ class ScraperManager:
                 proxy_url=self.proxy_url,
                 api_key=str(s.get("kungal_token") or ""),
                 base_url=str(s.get("kungal_base_url") or DEFAULT_KUNGAL_BASE_URL),
+                allow_nsfw=self.allow_nsfw,
+                timeout=t,
+            ),
+            "miogal": MioGalScraper(
+                proxy_url=self.proxy_url,
+                base_url=str(s.get("miogal_base_url") or DEFAULT_MIOGAL_BASE_URL),
                 allow_nsfw=self.allow_nsfw,
                 timeout=t,
             ),
@@ -952,16 +970,18 @@ class ScraperManager:
     _ENRICH_ZH_PRIORITY: dict[str, int] = {
         "ymgal": 0,
         "kungal": 1,
-        "touchgal": 2,
-        "bangumi": 3,
-        "steam": 4,
-        "vndb": 5,
-        "dlsite": 6,
-        "igdb": 7,
+        "miogal": 2,
+        "touchgal": 3,
+        "bangumi": 4,
+        "steam": 5,
+        "vndb": 6,
+        "dlsite": 7,
+        "igdb": 8,
     }
     _DEFAULT_ENRICH_META_SOURCES: tuple[str, ...] = (
         "ymgal",
         "kungal",
+        "miogal",
         "touchgal",
         "bangumi",
         "vndb",
@@ -1062,7 +1082,7 @@ class ScraperManager:
                     return det
 
             query_terms = [search_term_primary] + ([search_term_alt] if search_term_alt else [])
-            if sid in ("ymgal", "kungal", "touchgal", "bangumi") and has_chinese(title):
+            if sid in ("ymgal", "kungal", "miogal", "touchgal", "bangumi") and has_chinese(title):
                 query_terms = [title.strip()] + ([original_title.strip()] if original_title.strip() else [])
 
             best_cand: ScraperSearchResult | None = None
@@ -1085,7 +1105,7 @@ class ScraperManager:
                 return None
 
             if best_cand.source_id and (
-                not best_cand.description or sid in ("ymgal", "bangumi", "steam", "dlsite", "kungal")
+                not best_cand.description or sid in ("ymgal", "bangumi", "steam", "dlsite", "kungal", "miogal")
             ):
                 det = await self._get_detail_single(sid, best_cand.source_id)
                 if det and _is_same_work(ref_titles, ref_year, det):

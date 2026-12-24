@@ -72,6 +72,8 @@ def _build_asset_headers(url: str) -> dict[str, str]:
         headers["Referer"] = "https://www.ymgal.games/"
     elif "kungal" in host:
         headers["Referer"] = "https://www.kungal.com/"
+    elif "gal.games" in host or "iij.li" in host:
+        headers["Referer"] = "https://gal.games/"
     elif "igdb.com" in host:
         headers["Referer"] = "https://www.igdb.com/"
     return headers

@@ -7,6 +7,7 @@ export interface ScraperFieldConfig {
     | 'ymgal_client_secret'
     | 'kungal_base_url'
     | 'kungal_token'
+    | 'miogal_base_url'
     | 'bangumi_token'
     | 'touchgal_api_key'
     | 'steamgriddb_api_key'
@@ -19,7 +20,7 @@ export interface ScraperFieldConfig {
 }
 
 export interface ScraperSourceConfig {
-  id: 'ymgal' | 'kungal' | 'dlsite' | 'vndb' | 'bangumi' | 'steam' | 'touchgal' | 'steamgriddb' | 'igdb'
+  id: 'ymgal' | 'kungal' | 'miogal' | 'dlsite' | 'vndb' | 'bangumi' | 'steam' | 'touchgal' | 'steamgriddb' | 'igdb'
   name: string
   shortName: string
   description: string
@@ -84,6 +85,25 @@ export const SCRAPER_SOURCES: ScraperSourceConfig[] = [
     docUrl: 'https://www.kungal.com',
     docLinkLabel: '访问鲲Gal ↗',
     docHint: '默认使用 kungal.com，可配置自定义地址或访问 Token。',
+  },
+  {
+    id: 'miogal',
+    name: 'MioGal 澪 Galgame',
+    shortName: 'MioGal',
+    description: '中文 Galgame 资源元数据库，支持 gal.games/games/{id} 直查、高清竖版封面与游戏截图',
+    group: 'free',
+    authType: 'none',
+    fields: [
+      {
+        key: 'miogal_base_url',
+        label: '站点 / 镜像地址',
+        placeholder: 'https://gal.games',
+        defaultValue: 'https://gal.games',
+      },
+    ],
+    docUrl: 'https://gal.games/games',
+    docLinkLabel: '访问澪 Galgame ↗',
+    docHint: '免 Key，默认使用 gal.games，可配置自定义镜像地址。',
   },
   {
     id: 'dlsite',

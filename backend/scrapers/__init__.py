@@ -8,6 +8,7 @@ from backend.scrapers.base import (
 from backend.scrapers.dlsite import DLsiteScraper
 from backend.scrapers.igdb import IGDBScraper
 from backend.scrapers.kungal import KungalScraper
+from backend.scrapers.miogal import MioGalScraper
 from backend.scrapers.manager import (
     ScraperManager,
     rerank_results,
@@ -28,6 +29,7 @@ __all__ = [
     "score_search_result",
     "rerank_results",
     "KungalScraper",
+    "MioGalScraper",
     "YMGalScraper",
     "DLsiteScraper",
     "VNDBScraper",

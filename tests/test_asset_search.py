@@ -362,6 +362,7 @@ class HeroAssetSearchAggregationTestCase(unittest.IsolatedAsyncioTestCase):
                 ("steamgriddb", "cover"),
                 ("ymgal", "cover"),
                 ("kungal", "cover"),
+                ("miogal", "cover"),
                 ("touchgal", "cover"),
                 ("vndb", "cover"),
                 ("bangumi", "cover"),
@@ -373,7 +374,7 @@ class HeroAssetSearchAggregationTestCase(unittest.IsolatedAsyncioTestCase):
         # Cover 查图保持原有顺序（不把 Steam 横版头图重排到 SteamGridDB 竖版 Grid 之前）
         self.assertEqual(
             [it["source"] for it in res["items"]],
-            ["SteamGridDB", "YMGal", "Kungal", "TouchGal", "VNDB", "Bangumi", "DLsite", "Steam", "IGDB"],
+            ["SteamGridDB", "YMGal", "Kungal", "MioGal", "TouchGal", "VNDB", "Bangumi", "DLsite", "Steam", "IGDB"],
         )
         self.assertTrue(all(it["asset_role"] == "cover" for it in res["items"]))
         self.assertTrue(all(it["asset_roles"] == ["cover"] for it in res["items"]))
@@ -690,6 +691,55 @@ class HeroAssetSearchApiEndpointTestCase(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_apply_prefixed.status_code, 200)
         finally:
             app.dependency_overrides.pop(get_db, None)
+
+    async def test_miogal_hero_candidate_fetcher_uses_detail_previews(self) -> None:
+        from backend.scrapers.base import ScraperGameDetail, ScraperSearchResult
+        from backend.scrapers.miogal import MioGalScraper
+
+        scraper = MioGalScraper()
+        search_hit = ScraperSearchResult(
+            source="miogal",
+            source_id="11101",
+            title="千恋＊万花",
+            cover_url="https://l.iij.li/cover/w1280/c.webp@webp",
+        )
+        detail_hit = ScraperGameDetail(
+            source="miogal",
+            source_id="11101",
+            title="千恋＊万花",
+            cover_url="https://l.iij.li/cover/w1280/c.webp@webp",
+            background_url="https://l.iij.li/p1/w1280/p1.webp@webp",
+            screenshots=[
+                "https://l.iij.li/p1/w1280/p1.webp@webp",
+                "https://l.iij.li/p2/w1280/p2.webp@webp",
+            ],
+        )
+
+        async def _fake_search(_q: str, limit: int = 8):
+            return [search_hit]
+
+        async def _fake_detail(_sid: str):
+            return detail_hit
+
+        with (
+            patch.object(scraper, "search", side_effect=_fake_search),
+            patch.object(scraper, "get_detail", side_effect=_fake_detail),
+        ):
+            heroes = await asset_search_mod._fetch_generic_scraper_image_candidates(
+                "hero", "千恋万花", scraper, "MioGal"
+            )
+            covers = await asset_search_mod._fetch_generic_scraper_image_candidates(
+                "cover", "千恋万花", scraper, "MioGal"
+            )
+
+        self.assertEqual(
+            [c.url for c in heroes],
+            [
+                "https://l.iij.li/p1/w1280/p1.webp@webp",
+                "https://l.iij.li/p2/w1280/p2.webp@webp",
+            ],
+        )
+        self.assertEqual([c.url for c in covers], ["https://l.iij.li/cover/w1280/c.webp@webp"])
 
 
 if __name__ == "__main__":

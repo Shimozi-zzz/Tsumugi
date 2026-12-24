@@ -8,6 +8,7 @@ export type ImportTab =
   | 'aggregated'
   | 'ymgal'
   | 'kungal'
+  | 'miogal'
   | 'dlsite'
   | 'bgm'
   | 'bangumi'
@@ -202,6 +203,7 @@ export interface ScraperSettingsResponse {
   ymgal_client_secret: string
   kungal_base_url: string
   kungal_token: string
+  miogal_base_url: string
   bangumi_token: string
   touchgal_api_key: string
   steamgriddb_api_key: string
@@ -227,6 +229,7 @@ export interface ScraperSettingsUpdatePayload {
   ymgal_client_secret?: string | null
   kungal_base_url?: string | null
   kungal_token?: string | null
+  miogal_base_url?: string | null
   bangumi_token?: string | null
   touchgal_api_key?: string | null
   steamgriddb_api_key?: string | null
@@ -299,6 +302,7 @@ export interface AppSettings {
   source_links?: {
     ymgal?: string
     kungal?: string
+    miogal?: string
     bangumi?: string
     touchgal?: string
     steamgriddb?: string
@@ -823,6 +827,7 @@ export interface BangumiSyncResponse {
 export type MetadataSourceKey =
   | 'ymgal'
   | 'kungal'
+  | 'miogal'
   | 'dlsite'
   | 'vndb'
   | 'bangumi'

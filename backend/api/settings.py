@@ -27,6 +27,7 @@ router = APIRouter(prefix="/api/settings", tags=["Settings"])
 SOURCE_TOKEN_LINKS: dict[str, str] = {
     "ymgal": "https://www.ymgal.games/developer",
     "kungal": "https://www.kungal.com",
+    "miogal": "https://gal.games/games",
     "bangumi": "https://next.bgm.tv/demo/access-token",
     "touchgal": "https://developer.touchgal.com",
     "steamgriddb": "https://www.steamgriddb.com/profile/preferences/api",

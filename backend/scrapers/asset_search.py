@@ -25,6 +25,7 @@ from backend.scrapers.bilibili import (
 from backend.scrapers.dlsite import DLsiteScraper
 from backend.scrapers.igdb import IGDBScraper
 from backend.scrapers.kungal import KungalScraper
+from backend.scrapers.miogal import MioGalScraper
 from backend.scrapers.steam import (
     STEAM_CDN_BASE,
     STEAM_DETAIL_URL,
@@ -48,11 +49,12 @@ AssetType = Literal["cover", "logo", "hero", "background", "spine", "pv"]
 AssetRole = Literal["hero", "cover"]
 
 IMAGE_SOURCE_TIMEOUT_SEC = 12.0
-HERO_DEFAULT_SOURCES: tuple[str, ...] = ("steamgriddb", "vndb", "steam", "kungal", "igdb")
+HERO_DEFAULT_SOURCES: tuple[str, ...] = ("steamgriddb", "vndb", "steam", "miogal", "kungal", "igdb")
 COVER_DEFAULT_SOURCES: tuple[str, ...] = (
     "steamgriddb",
     "ymgal",
     "kungal",
+    "miogal",
     "touchgal",
     "vndb",
     "bangumi",
@@ -80,6 +82,9 @@ SOURCE_ALIASES: dict[str, str] = {
     "steam": "steam",
     "ymgal": "ymgal",
     "kungal": "kungal",
+    "miogal": "miogal",
+    "mio": "miogal",
+    "galgames": "miogal",
     "dlsite": "dlsite",
     "igdb": "igdb",
     "touchgal": "touchgal",
@@ -772,6 +777,39 @@ async def _fetch_generic_scraper_image_candidates(
     items = await scraper.search(query, limit=8)
     candidates: list[AssetCandidate] = []
     seen_urls: set[str] = set()
+
+    # MioGal 搜索列表仅返回竖版封面，Hero 模式下补充拉取前 2 条高相关作品详情提取高清横版预览截图
+    if asset_type == "hero" and isinstance(scraper, MioGalScraper) and items:
+        detail_targets = [it for it in items[:2] if it.source_id]
+        if detail_targets:
+            details = await asyncio.gather(
+                *(scraper.get_detail(it.source_id) for it in detail_targets),
+                return_exceptions=True,
+            )
+            for src_item, det in zip(detail_targets, details):
+                if isinstance(det, Exception) or det is None:
+                    continue
+                preview_urls = list(det.screenshots or [])
+                if det.background_url and det.background_url not in preview_urls:
+                    preview_urls.insert(0, det.background_url)
+                for idx, raw_preview in enumerate(preview_urls[:6], start=1):
+                    url = _normalize_url(raw_preview)
+                    if not url or url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    candidates.append(
+                        AssetCandidate(
+                            id=_make_id(source_label, url),
+                            url=url,
+                            thumb_url=url,
+                            source=source_label,
+                            title=f"{det.title or src_item.title} (预览图 {idx})",
+                            mime_hint="image",
+                        )
+                    )
+            if candidates:
+                return candidates
+
     for it in items:
         raw_url = (it.background_url or it.cover_url) if asset_type == "hero" else it.cover_url
         url = _normalize_url(raw_url)
@@ -1079,6 +1117,7 @@ async def _search_image_pipeline(
     tgal: TouchGalScraper = scrapers["touchgal"]
     ymgal: YMGalScraper = scrapers["ymgal"]
     kungal: KungalScraper = scrapers["kungal"]
+    miogal: MioGalScraper = scrapers["miogal"]
     dlsite: DLsiteScraper = scrapers["dlsite"]
     igdb: IGDBScraper = scrapers["igdb"]
 
@@ -1114,6 +1153,8 @@ async def _search_image_pipeline(
             return await _fetch_generic_scraper_image_candidates(fetch_type, search_q, ymgal, "YMGal")
         if src_name == "kungal":
             return await _fetch_generic_scraper_image_candidates(fetch_type, search_q, kungal, "Kungal")
+        if src_name == "miogal":
+            return await _fetch_generic_scraper_image_candidates(fetch_type, search_q, miogal, "MioGal")
         if src_name == "dlsite":
             return await _fetch_generic_scraper_image_candidates(fetch_type, search_q, dlsite, "DLsite")
         if src_name == "igdb":
@@ -1135,6 +1176,7 @@ async def _search_image_pipeline(
             "touchgal": _fetch_touchgal_candidates,
             "ymgal": _fetch_generic_scraper_image_candidates,
             "kungal": _fetch_generic_scraper_image_candidates,
+            "miogal": _fetch_generic_scraper_image_candidates,
             "dlsite": _fetch_generic_scraper_image_candidates,
             "igdb": _fetch_generic_scraper_image_candidates,
         }
@@ -1366,6 +1408,11 @@ async def search_asset_candidates(
             proxy_url=proxy_url,
             api_key=str(keys.get("kungal_token") or ""),
             base_url=str(keys.get("kungal_base_url") or ""),
+            allow_nsfw=allow_nsfw,
+        ),
+        "miogal": MioGalScraper(
+            proxy_url=proxy_url,
+            base_url=str(keys.get("miogal_base_url") or ""),
             allow_nsfw=allow_nsfw,
         ),
         "dlsite": DLsiteScraper(proxy_url=proxy_url, allow_nsfw=allow_nsfw),
@@ -1746,6 +1793,11 @@ async def search_asset_candidates_stream(
             proxy_url=proxy_url,
             api_key=str(keys.get("kungal_token") or ""),
             base_url=str(keys.get("kungal_base_url") or ""),
+            allow_nsfw=allow_nsfw,
+        ),
+        "miogal": MioGalScraper(
+            proxy_url=proxy_url,
+            base_url=str(keys.get("miogal_base_url") or ""),
             allow_nsfw=allow_nsfw,
         ),
         "dlsite": DLsiteScraper(proxy_url=proxy_url, allow_nsfw=allow_nsfw),

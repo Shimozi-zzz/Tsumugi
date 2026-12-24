@@ -29,6 +29,7 @@ import type {
 const DEFAULT_SOURCE_LINKS: Record<string, string> = {
   ymgal: 'https://www.ymgal.games/developer',
   kungal: 'https://www.kungal.com',
+  miogal: 'https://gal.games/games',
   bangumi: 'https://next.bgm.tv/demo/access-token',
   touchgal: 'https://developer.touchgal.com',
   steamgriddb: 'https://www.steamgriddb.com/profile/preferences/api',
@@ -71,6 +72,7 @@ const scraperLoading = ref(false)
 const enabledSources = reactive<Record<string, boolean>>({
   ymgal: true,
   kungal: true,
+  miogal: true,
   dlsite: true,
   vndb: true,
   bangumi: true,
@@ -84,6 +86,7 @@ const scraperFields = reactive<Record<string, string>>({
   ymgal_client_secret: '',
   kungal_base_url: 'https://www.kungal.com',
   kungal_token: '',
+  miogal_base_url: 'https://gal.games',
   bangumi_token: '',
   touchgal_api_key: '',
   steamgriddb_api_key: '',
@@ -114,6 +117,7 @@ function hydrateScraperSettings(cfg?: ScraperSettingsResponse | null) {
   }
   scraperFields.ymgal_client_id = cfg.ymgal_client_id || ''
   scraperFields.kungal_base_url = cfg.kungal_base_url || 'https://www.kungal.com'
+  scraperFields.miogal_base_url = cfg.miogal_base_url || 'https://gal.games'
   scraperFields.igdb_client_id = cfg.igdb_client_id || ''
 
   const secValues: Record<string, string> = {
@@ -651,6 +655,7 @@ async function saveAll() {
       enabled_sources: { ...enabledSources },
       ymgal_client_id: (scraperFields.ymgal_client_id || '').trim(),
       kungal_base_url: (scraperFields.kungal_base_url || '').trim() || 'https://www.kungal.com',
+      miogal_base_url: (scraperFields.miogal_base_url || '').trim() || 'https://gal.games',
       igdb_client_id: (scraperFields.igdb_client_id || '').trim(),
       clear_fields: clearFields,
     }
